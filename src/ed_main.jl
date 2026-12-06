@@ -3,7 +3,6 @@ using LinearAlgebra
 using KrylovKit
 using Printf
 using TOML
-using LinearAlgebra
 using CUDA
 using Random
 using ComponentArrays
@@ -16,36 +15,27 @@ function main()
     @printf("=== スピン1ボソン 厳密対角化 ===\n")
     k_max = 5
     n_modes = 2 * k_max + 1
-    n_particles = 3
+    n_particles = 5                 # 奇数 (N+1 粒子系)
     L_box = n_particles * 2 * π / 4
     hbar2_over_2m = 1.0
-    c0 = 0.0
-    c1 = 0.2
-    target_Mz = 0
+    c0 = 3.0
+    c1 = 1.0
+    target_Mz = 1                   # |N+1, S=1, M=1>
     target_P = 0
     constrain_P = true
-    
-    # ハミルトニアン係数（接触相互作用）
-    params = SystemParams(
-        k_max,
-        n_modes,
-        L_box,
-        hbar2_over_2m,
-        c0,  # c0 (密度相互作用)
-        c1   # c1 (スピン交換相互作用)
-    )
+
+    @inline cell_index(m, s) = (s - 1) * n_modes + m
+
+    params = SystemParams(k_max, n_modes, L_box, hbar2_over_2m, c0, c1)
 
     dirname = "./data/" * Dates.format(now(), "yyyymmdd") * "_exact"
     mkpath(dirname)
-    filename = dirname * "/space_correlation_N$(n_particles)_k$(k_max)_c0$(c0)_c1$(@sprintf("%.3f", c1))_Mz$(target_Mz)_P$(target_P)_L$(@sprintf("%.3f", L_box)).txt"
-    logfilename = dirname * "/log_N$(n_particles)_k$(k_max)_c0$(c0)_c1$(@sprintf("%.3f", c1))_Mz$(target_Mz)_P$(target_P)_L$(@sprintf("%.3f", L_box)).txt"
-
-    open(filename, "w") do io
-        @printf(io, "k_max = %d (モード数 %d), N = %d\n", k_max, n_modes, n_particles)
-    end
+    tag = "N$(n_particles)_k$(k_max)_c0$(c0)_c1$(@sprintf("%.3f", c1))_Mz$(target_Mz)_P$(target_P)_L$(@sprintf("%.3f", L_box))"
+    filename    = dirname * "/space_correlation_" * tag * ".txt"
+    qstarname   = dirname * "/spinon_charge_" * tag * ".txt"
+    logfilename = dirname * "/log_" * tag * ".txt"
 
     f = open(logfilename, "w")
-    
     @printf(f, "k_max = %d (モード数 %d), N = %d\n", k_max, n_modes, n_particles)
     @printf(f, "c0 = %.3e, c1 = %.3e, hbar2/2m = %.3f\n", c0, c1, hbar2_over_2m)
 
@@ -56,67 +46,34 @@ function main()
     @printf("完了 (%.1f 秒)\n", time() - t0)
     @printf(f, "セクター次元: %d\n\n", dim)
 
-    print("インデックス辞書を構築中... "); flush(stdout)
-    t0 = time()
     index = Dict{Vector{UInt128}, Int}()
     sizehint!(index, dim)
     for (i, occ) in enumerate(basis)
         index[occ] = i
     end
-    @printf("完了 (%.1f 秒)\n\n", time() - t0)
 
     print("ハミルトニアンを構築中...\n"); flush(stdout)
     t0 = time()
     H = build_hamiltonian(basis, index, params)
     @printf("完了 (%.1f 秒)\n", time() - t0)
-    @printf("非ゼロ要素数: %d (密度 %.2e)\n", nnz(H), nnz(H) / dim^2)
-
-    # エルミート性チェック
     herm = maximum(abs.(H - transpose(H)))
-    @printf("エルミート性: max|H - Hᵀ| = %.3e %s\n\n",
-            herm, herm < 1e-10 ? "(OK)" : "(NG!)")
+    @printf("エルミート性: max|H - Hᵀ| = %.3e %s\n\n", herm, herm < 1e-10 ? "(OK)" : "(NG!)")
 
     print("Lanczos で基底状態を計算中...\n"); flush(stdout)
     t0 = time()
-    # 対称行列なので eigsolve に issymmetric=true を渡す
     vals, vecs, info = eigsolve(H, dim, 2, :SR;
-                                issymmetric = true,
-                                krylovdim = 60,
-                                maxiter = 500,
-                                tol = 1e-12)
+                                issymmetric = true, krylovdim = 60,
+                                maxiter = 500, tol = 1e-12)
     @printf("完了 (%.1f 秒, 収束: %s)\n\n", time() - t0,
             info.converged >= 2 ? "OK" : "不十分")
 
     @printf(f, "基底エネルギー   E0 = %.10f\n", vals[1])
-    if length(vals) >= 2
+    length(vals) >= 2 &&
         @printf(f, "第1励起          E1 = %.10f  (gap = %.6f)\n", vals[2], vals[2] - vals[1])
-    end
 
-    # ----- 基底状態の解析 -----
     gs = vecs[1]
     gs ./= norm(gs)
 
-    # 全運動量 P の分布 (P制限なしのとき、どの P に基底状態があるか)
-    if !constrain_P
-        p_weight = Dict{Int, Float64}()
-        for (i, occ) in enumerate(basis)
-            p = 0
-            for s in 1:3, m in 1:n_modes
-                p += Int(occ[cell_index(m, s)]) * (m - k_max - 1)
-            end
-            p_weight[p] = get(p_weight, p, 0.0) + abs2(gs[i])
-        end
-        @printf(f, "\n基底状態の全運動量 P の分布:\n")
-        for p in sort(collect(keys(p_weight)))
-            w = p_weight[p]
-            if w > 1e-8
-                @printf(f, "  P = %+d : %.6f\n", p, w)
-            end
-        end
-    end
-
-    # スピンセクター分布
-    @inline cell_index(m, s) = (s - 1) * n_modes + m
     sec = Dict{NTuple{3,Int}, Float64}()
     for (i, occ) in enumerate(basis)
         ns = ntuple(s -> sum(Int(occ[cell_index(m, s)]) for m in 1:n_modes), 3)
@@ -127,123 +84,176 @@ function main()
         w > 1e-6 && @printf(f, "  %s : %.6f\n", ns, w)
     end
 
-    # <N_s>, <N_s(N_s-1)>  (rho2(q=0) の検証用)
-    Ns_mean = zeros(3); Ns_diag = zeros(3)
-    for (i, occ) in enumerate(basis)
-        w = abs2(gs[i])
-        for s in 1:3
-            Ns = sum(Int(occ[cell_index(m, s)]) for m in 1:n_modes)
-            Ns_mean[s] += w * Ns
-            Ns_diag[s] += w * Ns * (Ns - 1)
-        end
-    end
-    @printf(f, "\n<N_s>        = [%.6f, %.6f, %.6f]\n", Ns_mean...)
-    @printf(f, "<N_s(N_s-1)> = [%.6f, %.6f, %.6f]  (ρ₂(q=0) の理論値)\n", Ns_diag...)
+    print("ρ₂(q) を計算中... "); flush(stdout)
+    t0 = time()
+    rho2_q = compute_rho2(gs, basis, index, k_max)
+    @printf("完了 (%.1f 秒)\n", time() - t0)
 
-    # <N_s>, <N_s(N_s-1)>  (rho2(q=0) の検証用)
-    n_off = 0
-    for (i, occ) in enumerate(basis)
-        w = abs2(gs[i])
-        for s in 1:3
-            n_off += w * occ[cell_index(k_max + 1, s)]
-        end
-    end
-    n_off = n_particles - n_off
-    @printf(f, "\n<N_off> = %.6f\n", n_off)
+    eval_space_correlation(rho2_q, gs, basis, k_max, L_box, n_particles, filename)
+    eval_spinon_charge(rho2_q, gs, basis, k_max, L_box, n_particles, qstarname, f)
 
     close(f)
-
-    eval_space_correlation(gs, basis, index, k_max, L_box, filename)
-
     return vals[1]
 end
 
-function eval_space_correlation(gs::Vector{Float64}, basis, index, k_max, L_box, filename)
-    touch(filename)
-
+"""
+rho2_q[qi, s1, s2] = Σ_{m1,m2} ⟨a†_{m1+q,s1} a†_{m2-q,s2} a_{m2,s2} a_{m1,s1}⟩,
+qi = q + 2k_max + 1 (q ∈ -2k_max:2k_max, 単位 2π/L)
+"""
+function compute_rho2(gs::Vector{Float64}, basis, index, k_max)
     n_modes = 2k_max + 1
     q_range = -2k_max : 2k_max
     rho2_q = zeros(ComplexF64, length(q_range), 3, 3)
     cell(m, s) = (s - 1) * n_modes + m
-    occ = zeros(Int8, n_modes * 3)
+    occ = zeros(UInt128, n_modes * 3)
 
     for (j, occ_j) in enumerate(basis)
         cj = gs[j]
         abs(cj) < 1e-14 && continue
-
         for s1 in 1:3, s2 in 1:3, (qi, q) in enumerate(q_range)
             for m1 in 1:n_modes, m2 in 1:n_modes
                 m1n = m1 + q;  m2n = m2 - q
                 (1 <= m1n <= n_modes && 1 <= m2n <= n_modes) || continue
-
                 copyto!(occ, occ_j)
-                # 消滅: (m1,s1) → (m2,s2)  [順序に注意]
                 i1 = cell(m1, s1)
                 occ[i1] == 0 && continue
                 amp = sqrt(Float64(occ[i1])); occ[i1] -= 1
                 i2 = cell(m2, s2)
                 occ[i2] == 0 && continue
                 amp *= sqrt(Float64(occ[i2])); occ[i2] -= 1
-                # 生成: (m2n,s2) → (m1n,s1)
                 j2 = cell(m2n, s2); occ[j2] += 1; amp *= sqrt(Float64(occ[j2]))
                 j1 = cell(m1n, s1); occ[j1] += 1; amp *= sqrt(Float64(occ[j1]))
-
                 i = get(index, occ, 0)
                 i == 0 && continue
                 rho2_q[qi, s1, s2] += conj(gs[i]) * cj * amp
             end
         end
     end
-   
-    total = sum(real.(rho2_q[2 * k_max + 1, :, :]))
-    @printf("Σ_ss' ρ₂(0) = %.10f \n", total)
+    return rho2_q
+end
 
-    rho2_q_11 = rho2_q[:, 1, 1]
-    rho2_q_22 = rho2_q[:, 2, 2]
-    rho2_q_33 = rho2_q[:, 3, 3]
-    ## 1, 2; 2, 3; 3, 1 の相関用
-    rho2_q_12 = rho2_q[:, 1, 2]
-    rho2_q_23 = rho2_q[:, 2, 3]
-    rho2_q_31 = rho2_q[:, 3, 1]
- 
+"""
+スピノンに付随する電荷 q* (ノート §4.1)
+C(q) = ⟨F_z(q) n(-q)⟩ = Σ f_{s1} ρ₂(-q; s1, s2) + Σ_{k,k+q∈cutoff} m ⟨n_{k,m}⟩
+q*(q) = C(q) / ⟨F_z(0)⟩   (q ≠ 0)
+"""
+function eval_spinon_charge(rho2_q, gs::Vector{Float64}, basis, k_max, L_box,
+                            n_particles, filename, logio)
+    n_modes = 2k_max + 1
+    cell(m, s) = (s - 1) * n_modes + m
+    fz = (-1.0, 0.0, 1.0)
+    qidx(q) = q + 2k_max + 1
 
-    # フーリエ変換
-    ## L_box = Float32(2 * π)
+    # 一体占有 <n_{k,m}> と <Fz>, <Fz²>
+    nk = zeros(n_modes, 3)
+    Fz2 = 0.0
+    for (i, o) in enumerate(basis)
+        w = abs2(gs[i]); w < 1e-30 && continue
+        mz = 0
+        for s in 1:3, m in 1:n_modes
+            n = Int(o[cell(m, s)])
+            nk[m, s] += w * n
+            mz += (s - 2) * n
+        end
+        Fz2 += w * mz^2
+    end
+    Fz0 = sum(fz[s] * nk[m, s] for m in 1:n_modes, s in 1:3)
+
+    # ||F+ ψ||²  (S = M なら 0)
+    Fp = Dict{Vector{UInt128}, Float64}()
+    for (i, o) in enumerate(basis)
+        c = gs[i]; abs(c) < 1e-14 && continue
+        for s in 1:2, m in 1:n_modes          # m_spin: -1→0, 0→+1, 係数 √2
+            ia = cell(m, s); o[ia] == 0 && continue
+            new = copy(o)
+            amp = sqrt(Float64(new[ia])); new[ia] -= 1
+            ib = cell(m, s + 1); new[ib] += 1; amp *= sqrt(Float64(new[ib]))
+            Fp[new] = get(Fp, new, 0.0) + sqrt(2.0) * amp * c
+        end
+    end
+    FpNorm = sum(abs2, values(Fp); init = 0.0)
+    F2 = Fz2 + Fz0 + FpNorm
+
+    @printf("\n<Fz> = %.10f,  <F²> = %.10f  (S=1 なら 2),  ||F₊ψ||² = %.3e\n",
+            Fz0, F2, FpNorm)
+    @printf(logio, "\n<Fz> = %.10f, <F^2> = %.10f, ||F+psi||^2 = %.3e\n", Fz0, F2, FpNorm)
+
+    # C(q) の各成分
+    function C_of(q)
+        qi = qidx(-q)
+        C_pair = sum(fz[s1] * real(rho2_q[qi, s1, s2]) for s1 in 1:3, s2 in 1:3)
+        C_self = sum(fz[s] * nk[m, s] for s in 1:3, m in 1:n_modes if 1 <= m + q <= n_modes)
+        C_imag = sum(fz[s1] * imag(rho2_q[qi, s1, s2]) for s1 in 1:3, s2 in 1:3)
+        return C_pair, C_self, C_imag
+    end
+
+    Cp0, Cs0, _ = C_of(0)
+    @printf("C(0) = %.10f  (理論 N<Mz> = %.10f)\n", Cp0 + Cs0, n_particles * Fz0)
+
+    qstar = Dict{Int, Float64}()
+    open(filename, "w") do io
+        @printf(io, "# <Fz> = %.10f, <F^2> = %.10f, ||F+psi||^2 = %.3e\n", Fz0, F2, FpNorm)
+        @printf(io, "# C(0) = %.10f (theory N<Mz> = %.10f)\n", Cp0 + Cs0, n_particles * Fz0)
+        @printf(io, "j, q, C_pair, C_self, C_total, Im, q*\n")
+        for j in -2k_max:2k_max
+            j == 0 && continue
+            Cp, Cs, Ci = C_of(j)
+            qs = (Cp + Cs) / Fz0
+            qstar[j] = qs
+            @printf(io, "%3d, %.6f, %.10f, %.10f, %.10f, %.2e, %.10f\n",
+                    j, 2π * j / L_box, Cp, Cs, Cp + Cs, Ci, qs)
+        end
+    end
+
+    @printf("\n  j    q*(+j)        q*(-j)\n")
+    for j in 1:k_max
+        @printf("%3d  %.8f  %.8f\n", j, qstar[j], qstar[-j])
+    end
+    # q* が q² で振る舞うと仮定した粗い外挿 (j = 1, 2)
+    q_ext = (4 * qstar[1] - qstar[2]) / 3
+    @printf("q*(q→0) 粗い外挿 [(4q*₁ - q*₂)/3] = %.8f\n", q_ext)
+    @printf(logio, "q*(j=1) = %.10f, q*(j=2) = %.10f, extrap = %.10f\n",
+            qstar[1], qstar[2], q_ext)
+    return qstar
+end
+
+"""前回の実空間相関 (C_ss', Cd, CFzFz, CnFz, g2)。出力は L·G(x)。"""
+function eval_space_correlation(rho2_q, gs::Vector{Float64}, basis, k_max, L_box,
+                                n_particles, filename)
+    q_range = -2k_max : 2k_max
+    nq = length(q_range)
+    q0 = 2k_max + 1
+    fz = (-1.0, 0.0, 1.0)
+
+    rho2_nn = zeros(ComplexF64, nq)
+    rho2_FF = zeros(ComplexF64, nq)
+    rho2_nF = zeros(ComplexF64, nq)
+    for s1 in 1:3, s2 in 1:3
+        @views rho2_nn .+= rho2_q[:, s1, s2]
+        @views rho2_FF .+= (fz[s1] * fz[s2]) .* rho2_q[:, s1, s2]
+        @views rho2_nF .+= fz[s2] .* rho2_q[:, s1, s2]
+    end
+    @printf("Σ_ss' ρ₂(0) = %.10f  (理論 N(N-1) = %d)\n",
+            real(rho2_nn[q0]), n_particles * (n_particles - 1))
+
     x_grid = Float32.(range(-L_box/2, L_box/2, length=1000))
     k_list = Float32.((2 * π / L_box) .* q_range)
     W = exp.(-1.0f0im .* x_grid .* k_list')
+    toX(v) = real.(W * v) ./ L_box
 
-    cor11_x_vec = real.(W * rho2_q_11) ./ L_box
-    cor22_x_vec = real.(W * rho2_q_22) ./ L_box
-    cor33_x_vec = real.(W * rho2_q_33) ./ L_box
+    C11 = toX(rho2_q[:, 1, 1]); C22 = toX(rho2_q[:, 2, 2]); C33 = toX(rho2_q[:, 3, 3])
+    C12 = toX(rho2_q[:, 1, 2]); C23 = toX(rho2_q[:, 2, 3]); C31 = toX(rho2_q[:, 3, 1])
+    Cnn = toX(rho2_nn); CFF = toX(rho2_FF); CnF = toX(rho2_nF)
+    g2  = Cnn .* (L_box / n_particles^2)
 
-    cor12_x_vec = real.(W * rho2_q_12) ./ L_box
-    cor23_x_vec = real.(W * rho2_q_23) ./ L_box
-    cor31_x_vec = real.(W * rho2_q_31) ./ L_box
-
-    rho2_total = dropdims(sum(rho2_q, dims=(2,3)), dims=(2,3))   # [n_q]
-    cord_x_vec = real.(W * rho2_total) ./ L_box
- 
-    open(filename, "a") do io
-        @printf(io, "x, C11, C22, C33, C12, C23, C31, Cd,\n")
-    end
-    for x in 1:1000
-        cor11_x = cor11_x_vec[x]
-        cor22_x = cor22_x_vec[x]
-        cor33_x = cor33_x_vec[x]
-        cor12_x = cor12_x_vec[x]
-        cor23_x = cor23_x_vec[x]
-        cor31_x = cor31_x_vec[x]
-        cord_x = cord_x_vec[x]
-        open(filename, "a") do io
-            @printf(io, "%6.3f, %6.9f, %6.9f, %6.9f, %6.9f, %6.9f, %6.9f, %6.9f\n", 
-            x_grid[x], cor11_x, cor22_x, cor33_x, cor12_x, cor23_x, cor31_x, cord_x)
+    open(filename, "w") do io
+        @printf(io, "x, C11, C22, C33, C12, C23, C31, Cd, CFzFz, CnFz, g2_nn\n")
+        for ix in eachindex(x_grid)
+            @printf(io, "%6.3f, %.9f, %.9f, %.9f, %.9f, %.9f, %.9f, %.9f, %.9f, %.9f, %.9f\n",
+                    x_grid[ix], C11[ix], C22[ix], C33[ix], C12[ix], C23[ix], C31[ix],
+                    Cnn[ix], CFF[ix], CnF[ix], g2[ix])
         end
     end
-    
-    @printf("n11_diag, n22_diag, n33_diag, max_correlation,\n") 
-    @printf("%6.3f, %6.3f, %6.3f, %6.3f, \n", rho2_q_11[k_max + 1], rho2_q_22[k_max + 1], rho2_q_33[k_max + 1], maximum(abs.(cor11_x_vec - cor33_x_vec)))
-    
     return nothing
 end
 
