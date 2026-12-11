@@ -308,6 +308,17 @@ function _calculate_bose_factor(proposed_states, factor_annihilate, m1_new, s1_n
     return sqrt(factor_annihilate * factor_create)
 end
 
+"""
+運動量空間の二体相関の局所推定量:
+  rho2_q[qi, s1, s2] = Σ_{m1,m2} ⟨a†_{m1+q,s1} a†_{m2-q,s2} a_{m2,s2} a_{m1,s1}⟩ の局所値
+
+運動量移行 q は全範囲 -2k_max..2k_max を扱う（2粒子が ±k_max まで取れるため）。
+出力レイアウト: [4k_max+1, 3, 3, n_walkers]、qi = q + 2k_max + 1。
+q = 0 平面はゼロのまま（対角値 ⟨N_a(N_b - δ_ab)⟩ で後から置き換える）。
+
+メモリ: proposed_states は (2k_max+1)×3×(9·4k_max·(2k_max+1)²)×n_walkers 要素。
+旧版（|q| ≤ k_max）の 2 倍なので、chunk を半分程度にすること。
+"""
 function compute_local_correlation(
     states::CuArray{Float32, 3}, 
     log_psi_current::CuArray{ComplexF32, 1}, 
@@ -317,11 +328,10 @@ function compute_local_correlation(
 )
     n_walkers = size(states, 3)
     n_modes = 2 * k_max + 1
-    n_q = 2 * k_max            # q = -k_max..-1, +1..+k_max (q=0 は対角項なので別扱い)
-    max_t_per = n_modes^2      # 1つの (s, q) ブロックが必要とするスロット数の上限
+    n_q = 4 * k_max            # q = -2k_max..-1, +1..+2k_max (q=0 は対角項なので別扱い)
+    max_t_per = n_modes^2      # 1つの (s1, s2, q) ブロックが必要とするスロット数の上限
     total_t = 9 * n_q * max_t_per
 
-    # 通しインデックス total_t で proposed_states と matrix_elements を 1対1 対応させる
     proposed_states = CUDA.zeros(Float32, n_modes, 3, total_t, n_walkers)
     matrix_elements = CUDA.zeros(Float32, total_t, n_walkers)
  
@@ -335,51 +345,57 @@ function compute_local_correlation(
         max_t_per,
     )
 
-    # (B) 提案状態をネットワークに通すため、バッチ次元を平坦化
+    # (B)(C)(D) ネットワークで一括評価
     flat_proposed = reshape(proposed_states, n_modes, 3, :)
-
-    # (C) ネットワークで一括評価
     flat_log_psi_prop = eval_complex_network(model, flat_proposed, ps, st)
-    
-    # (D) 元の形 [total_t, n_walkers] に戻す
     log_psi_prop = reshape(flat_log_psi_prop, total_t, n_walkers)
     
-    # (E) 各スロットの寄与 = 行列要素 × そのスロット自身の遷移先の ψ 比
+    # (E) 各スロットの寄与 = 行列要素 × ψ 比
     psi_ratio = exp.(log_psi_prop .- reshape(log_psi_current, 1, :))
     contrib = matrix_elements .* psi_ratio                       # [total_t, n_walkers]
 
-    # (F) ブロック構造 [max_t_per, n_q, 9, n_walkers] に戻し、スロット方向に和をとる
+    # (F) ブロック構造 [max_t_per, n_q, 3, 3, n_walkers] に戻し、スロット方向に和をとる
+    #     base の計算 (((s1-1)*3 + (s2-1))*n_q + (qi-1))*max_t_per と整合するよう
+    #     次元の並びは (slot, qi, s2, s1) になる点に注意
     contrib = reshape(contrib, max_t_per, n_q, 3, 3, n_walkers)
-    rho2_qs = dropdims(sum(contrib, dims=1), dims=1)             # [n_q, 3, n_walkers]
+    rho2_qs = dropdims(sum(contrib, dims=1), dims=1)             # [n_q, s2, s1, n_walkers]
+    rho2_qs = permutedims(rho2_qs, (1, 3, 2, 4))                 # [n_q, s1, s2, n_walkers]
 
-    # (G) 旧来の [n_modes(=q平面), 3, 3, n_walkers] レイアウトに詰め直す (q=0 平面はゼロのまま)
-    rho2_q = CUDA.zeros(ComplexF32, n_modes, 3, 3, n_walkers)
-    rho2_q[1:k_max, :, :, :] .= rho2_qs[1:k_max, :, :, :]    # q = -k_max..-1
-    rho2_q[k_max+2:n_modes, :, :, :] .= rho2_qs[k_max+1:n_q, :, :, :] # q = +1..+k_max
+    # (G) [4k_max+1, 3, 3, n_walkers] に詰め直す (q = 0 平面はゼロ)
+    n_qfull = 4 * k_max + 1
+    rho2_q = CUDA.zeros(ComplexF32, n_qfull, 3, 3, n_walkers)
+    rho2_q[1:2k_max, :, :, :]         .= rho2_qs[1:2k_max, :, :, :]       # q = -2k_max..-1
+    rho2_q[2k_max+2:n_qfull, :, :, :] .= rho2_qs[2k_max+1:n_q, :, :, :]   # q = +1..+2k_max
     
     return rho2_q
 end
 
 
 """
-全ウォーカーのすべての2体散乱プロセスを列挙し、運動量空間の相関を計算するカーネル
+全ウォーカーのすべての2体散乱プロセスを列挙し、運動量空間の相関を計算するカーネル。
+
+修正点（旧版からの変更）:
+  1. q の範囲を -2k_max..2k_max に拡張
+  2. 「同じセルから2個消す」の判定を (m1 == m2 && s1 == s2) に修正。
+     旧版は m1 == m2 だけで判定していたため、異なるスピン (s1 ≠ s2) で同じ運動量の
+     2原子の項が、n2 = 1 のとき抜け、n2 ≥ 2 のとき因子 n1(n2-1) と誤っていた。
 """
 function _correlation_kernel!(
     states,             # [n_modes, 3, n_walkers] 現在の状態
     proposed_states,    # [n_modes, 3, total_t, n_walkers] 遷移先を書き込むバッファ
     matrix_elements,    # [total_t, n_walkers] 行列要素を書き込むバッファ
     k_max::Int,
-    max_t_per::Int      # (s, q) ブロックあたりのスロット数 (= n_modes^2)
+    max_t_per::Int      # (s1, s2, q) ブロックあたりのスロット数 (= n_modes^2)
 )
     n_modes = 2 * k_max + 1
-    n_q = 2 * k_max
+    n_q = 4 * k_max
     w = (blockIdx().x - 1) * blockDim().x + threadIdx().x # 自分が担当するウォーカーID
 
     if w <= size(states, 3)
         for s1 in 1:3, s2 in 1:3
             for qi in 1:n_q
-                # qi = 1..k_max -> q = -k_max..-1,  qi = k_max+1..2k_max -> q = +1..+k_max
-                q = qi <= k_max ? qi - k_max - 1 : qi - k_max
+                # qi = 1..2k_max -> q = -2k_max..-1,  qi = 2k_max+1..4k_max -> q = +1..+2k_max
+                q = qi <= 2 * k_max ? qi - 2 * k_max - 1 : qi - 2 * k_max
                 base = (((s1 - 1) * 3 + (s2 - 1)) * n_q + (qi - 1)) * max_t_per
                 t = 1
 
@@ -391,8 +407,9 @@ function _correlation_kernel!(
                         n2 = states[m2, s2, w]
                         if n2 == 0; continue; end
 
-                        # 同一モードから2つ選ぶ場合は、2個以上いる必要がある
-                        if m1 == m2 && n2 < 2; continue; end
+                        # 同一セル（同じ運動量・同じスピン）から2つ選ぶ場合は、2個以上いる必要がある
+                        same = (m1 == m2 && s1 == s2)
+                        if same && n2 < 2; continue; end
                         
                         # 散乱後のモード
                         m1_new = m1 + q
@@ -402,11 +419,10 @@ function _correlation_kernel!(
                         end
 
                         transition_idx = base + t
-                        # 状態をコピーして更新 (このスロットは以後上書きされない)
                         _update_proposed_states!(proposed_states, states, n_modes, m1, s1, m2, s2, m1_new, s1, m2_new, s2, transition_idx, w)
 
                         # 行列要素の計算
-                        factor_annihilate = Float32(n1) * Float32(m1 == m2 ? n2 - 1 : n2)
+                        factor_annihilate = Float32(n1) * Float32(same ? n2 - 1 : n2)
                         matrix_elements[transition_idx, w] = _calculate_bose_factor(proposed_states, factor_annihilate, m1_new, s1, m2_new, s2, transition_idx, w)
 
                         t += 1
