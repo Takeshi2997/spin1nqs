@@ -237,138 +237,99 @@ function main()
     close(io)
 end
 
-function eval_space_correlation(states, outputs, w, k_max, L_box, threads, n_total, chunk, nqs_model, ps, st, dirname, epoch)
-    filename  = dirname * "/space_correlation" * "_epoch" * string(epoch) * ".txt"
-    if isfile(filename)
-        rm(filename)
-    end
-    touch(filename)
-    
-    ## 規格化定数
+"""
+実空間の密度相関を ED (ed_main.jl の eval_density_correlation) と同じ規格化で出力する。
+
+出力ファイル density_correlation_epoch<epoch>.txt の列:
+  x, θ = x/R,
+  Gρ(x)  = ⟨:ρ(x) ρ(0):⟩                （L 倍しない）
+  gρ(x)  = Gρ / (N(N-1)/L²)              （無相関で 1、角度平均が 1）
+  Gzz(x) = ⟨:F_z(x) F_z(0):⟩
+  n_ab(x) = ⟨:ρ_a(x) ρ_b(0):⟩           （a,b = 1,2,3 ↔ m = -1,0,+1 を仮定、9 成分）
+
+旧版の出力との関係: 旧 Cd = L·Gρ、旧 C_ab = L·n_ab。
+
+q の範囲は rho2 配列の大きさから自動で決める（現在の compute_local_correlation は
+|q| ≤ k_max。|q| ≤ 2k_max に拡張すればこの関数はそのまま使える）。
+"""
+function eval_space_correlation(states, outputs, w, k_max, L_box, threads, n_total, chunk,
+                                nqs_model, ps, st, dirname, epoch; nx::Int = 1001)
+    filename = dirname * "/density_correlation" * "_epoch" * string(epoch) * ".txt"
+
     w_sum = sum(w)
+    N  = Int(round(sum(Array(states[:, :, 1]))))    # 粒子数（全サンプルで共通）
+    R  = L_box / (2π)
+    mz = (-1.0, 0.0, 1.0)
 
-    ## ## 対角要素
-    ## Ns_w = dropdims(sum(states, dims=1), dims=1)
-    ## Ns_diag = dropdims(Array(sum(Ns_w .* (Ns_w .- Int32(1)) .* reshape(w_lst, 1, :), dims=2) ./ w_sum), dims=2)
-    ## n1_diag = Float32(Ns_diag[1])
-    ## n2_diag = Float32(Ns_diag[2])
-    ## n3_diag = Float32(Ns_diag[3])
-    ## Nd_w = dropdims(sum(states, dims=(1, 2)), dims=(1, 2))
-    ## Nd_diag = sum(Nd_w .* (Nd_w .- Int32(1)) .* w_lst) ./ w_sum
-    ## nd_diag = Float32(Nd_diag)
+    # --- q = 0 成分（対角）: ⟨N_a (N_b - δ_ab)⟩ を直接計算
+    Ns_w = Array(dropdims(sum(states, dims = 1), dims = 1))    # [3, n_samples]
+    w_cpu = Array(w)
+    Q0 = zeros(Float64, 3, 3)
+    for a in 1:3, b in 1:3
+        Q0[a, b] = sum(Ns_w[a, :] .* (Ns_w[b, :] .- (a == b ? 1 : 0)) .* w_cpu) / w_sum
+    end
 
-    ## 対角要素
-    Ns_w = dropdims(sum(states, dims=1), dims=1)
-    Ns_diag = dropdims(Array(sum(Ns_w .* (Ns_w .- Int32(1)) .* reshape(w, 1, :), dims=2) ./ w_sum), dims=2)
-    n11_diag = Float32(Ns_diag[1])
-    n22_diag = Float32(Ns_diag[2])
-    n33_diag = Float32(Ns_diag[3])
-    ## 1, 2; 2, 3; 3, 1 の相関用
-    Nss_off = dropdims(Array(sum(Ns_w .* circshift(Ns_w, 2) .* reshape(w, 1, :), dims=2) ./ w_sum), dims=2)
-    n12_diag = Float32(Nss_off[1])
-    n23_diag = Float32(Nss_off[2])
-    n31_diag = Float32(Nss_off[3])
-    ## 全粒子数の対角要素
-    Nd_w = dropdims(sum(states, dims=(1, 2)), dims=(1, 2))
-    Nd_diag = sum(Nd_w .* (Nd_w .- Int32(1)) .* w) ./ w_sum
-    nd_diag = Float32(Nd_diag)
-
-    ## 運動量空間の相関関数
-    rho2_q_loc = CUDA.zeros(ComplexF32, 2 * k_max + 1, 3, 3)
+    # --- 運動量空間の相関（全 9 成分）
+    rho2_q_loc = nothing
     for c in Iterators.partition(1:n_total, chunk)
-        inputs_c = states[:, :, c]
-        outputs_c = outputs[c]
-        w_tmp = w[c]
-        rho2_q_loc_c = compute_local_correlation(inputs_c, outputs_c, k_max, threads, nqs_model, ps, st)
-        rho2_q_loc += dropdims(sum(rho2_q_loc_c .* reshape(w_tmp, 1, 1, 1, :), dims=4), dims=4)
+        rho2_c = compute_local_correlation(states[:, :, c], outputs[c], k_max, threads,
+                                           nqs_model, ps, st)
+        part = dropdims(sum(rho2_c .* reshape(w[c], 1, 1, 1, :), dims = 4), dims = 4)
+        rho2_q_loc = rho2_q_loc === nothing ? part : rho2_q_loc .+ part
     end
-    rho2_q_mean = Array(rho2_q_loc ./ w_sum)   # [n_modes, 3]
-    ## rho2_q_1 = rho2_q_mean[:, 1, 1]
-    ## rho2_q_2 = rho2_q_mean[:, 2, 2]
-    ## rho2_q_3 = rho2_q_mean[:, 3, 3]
-    ## rho2_q_d = dropdims(sum(rho2_q_mean, dims=(2, 3)), dims=(2, 3))
-    ## rho2_q_1[k_max + 1] = n1_diag
-    ## rho2_q_2[k_max + 1] = n2_diag
-    ## rho2_q_3[k_max + 1] = n3_diag
-    ## rho2_q_d[k_max + 1] = nd_diag
-    
-    rho2_q_11 = rho2_q_mean[:, 1, 1]
-    rho2_q_22 = rho2_q_mean[:, 2, 2]
-    rho2_q_33 = rho2_q_mean[:, 3, 3]
-    rho2_q_11[k_max + 1] = n11_diag
-    rho2_q_22[k_max + 1] = n22_diag
-    rho2_q_33[k_max + 1] = n33_diag
-    ## 1, 2; 2, 3; 3, 1 の相関用
-    rho2_q_12 = rho2_q_mean[:, 1, 2]
-    rho2_q_23 = rho2_q_mean[:, 2, 3]
-    rho2_q_31 = rho2_q_mean[:, 3, 1]
-    rho2_q_12[k_max + 1] = n12_diag
-    rho2_q_23[k_max + 1] = n23_diag
-    rho2_q_31[k_max + 1] = n31_diag
-    println(n31_diag)
- 
-    rho2_q_d = dropdims(sum(rho2_q_mean, dims=(2, 3)), dims=(2, 3))
-    rho2_q_d[k_max + 1] = nd_diag
-    println(nd_diag)
+    rho2_q = ComplexF64.(Array(rho2_q_loc)) ./ w_sum            # [nq, 3, 3]
 
-    # フーリエ変換
-    ## L_box = Float32(2 * π)
-    x_grid = Float32.(range(-L_box/2, L_box/2, length=1000))
-    k_list = Float32.((2 * π / L_box) .* (-k_max:k_max))
-    W = exp.(-1.0f0im .* x_grid .* k_list')
-    ## cor1_x_vec = real.(W * rho2_q_1) ./ L_box
-    ## cor2_x_vec = real.(W * rho2_q_2) ./ L_box
-    ## cor3_x_vec = real.(W * rho2_q_3) ./ L_box
-    ## println(size(rho2_q_d))
-    ## cord_x_vec  = real.(W * rho2_q_d) ./ L_box
-    
-    cor11_x_vec = real.(W * rho2_q_11) ./ L_box
-    cor22_x_vec = real.(W * rho2_q_22) ./ L_box
-    cor33_x_vec = real.(W * rho2_q_33) ./ L_box
+    nq   = size(rho2_q, 1)
+    qmax = (nq - 1) ÷ 2
+    q0   = qmax + 1
+    rho2_q[q0, :, :] .= Q0                                       # q = 0 を対角値で置き換え
 
-    cor12_x_vec = real.(W * rho2_q_12) ./ L_box
-    cor23_x_vec = real.(W * rho2_q_23) ./ L_box
-    cor31_x_vec = real.(W * rho2_q_31) ./ L_box
+    # --- チェック
+    npairs  = real(sum(rho2_q[q0, :, :]))
+    maximag = maximum(abs.(imag.(rho2_q)))
 
-    cord_x_vec = real.(W * rho2_q_d) ./ L_box
- 
-    ## @printf("n1_diag, n2_diag, n3_diag, max_correlation,\n") 
-    ## @printf("%6.3f, %6.3f, %6.3f, %6.3f, \n", n1_diag, n2_diag, n3_diag, maximum(abs.(cor1_x_vec - cor3_x_vec)))
+    # --- 実空間へ（ED と同じ約束: ψ(x) = L^{-1/2} Σ_k a_k e^{ikx}）
+    x  = collect(range(-L_box / 2, L_box / 2, length = nx))     # nx 奇数で x = 0 を含む
+    k  = (2π / L_box) .* collect(-qmax:qmax)
+    Wm = cis.(-(x * k'))
+    toX(v) = real.(Wm * v) ./ L_box^2
 
-    ## open(filename, "a") do io
-    ##     @printf(io, "x, <n1>, <n2>, <n3>, <nd>,\n")
-    ## end
-    ## for x in 1:1000
-    ##     cor1_x = cor1_x_vec[x]
-    ##     cor2_x = cor2_x_vec[x]
-    ##     cor3_x = cor3_x_vec[x]
-    ##     cord_x = cord_x_vec[x]
-    ##     open(filename, "a") do io
-    ##         @printf(io, "%6.3f, %6.9f, %6.9f, %6.9f, %6.9f, \n", x_grid[x], cor1_x, cor2_x, cor3_x, cord_x)
-    ##     end
-    ## end
-    
-    open(filename, "a") do io
-        @printf(io, "x, C11, C22, C33, C12, C23, C31, Cd,\n")
+    n = Array{Float64}(undef, nx, 3, 3)
+    for a in 1:3, b in 1:3
+        n[:, a, b] = toX(rho2_q[:, a, b])
     end
-    for x in 1:1000
-        cor11_x = cor11_x_vec[x]
-        cor22_x = cor22_x_vec[x]
-        cor33_x = cor33_x_vec[x]
-        cor12_x = cor12_x_vec[x]
-        cor23_x = cor23_x_vec[x]
-        cor31_x = cor31_x_vec[x]
-        cord_x = cord_x_vec[x]
-        open(filename, "a") do io
-            @printf(io, "%6.3f, %6.9f, %6.9f, %6.9f, %6.9f, %6.9f, %6.9f, %6.9f\n", 
-            x_grid[x], cor11_x, cor22_x, cor33_x, cor12_x, cor23_x, cor31_x, cord_x)
+    Gρ  = dropdims(sum(n, dims = (2, 3)), dims = (2, 3))
+    Gzz = zeros(nx)
+    for a in 1:3, b in 1:3
+        Gzz .+= (mz[a] * mz[b]) .* n[:, a, b]
+    end
+    gρ = Gρ ./ (N * (N - 1) / L_box^2)
+    asym = maximum(abs.(Gρ .- reverse(Gρ)))
+    ix0 = (nx + 1) ÷ 2
+
+    @printf("密度相関のチェック (q の範囲 |q| ≤ %d):\n", qmax)
+    @printf("  Σ_ab ρ₂(q=0) = %.6f  (N(N-1) = %d)\n", npairs, N * (N - 1))
+    @printf("  max|Im ρ₂(q)| = %.3e,  max|Gρ(x)-Gρ(-x)| = %.3e\n", maximag, asym)
+    @printf("  gρ(0) = %.6f, gρ(L/2) = %.6f\n", gρ[ix0], gρ[end])
+    qmax < 2k_max && @printf("  注意: |q| ≤ %d のみ（全範囲は |q| ≤ %d）。短距離と裾に打ち切りの誤差あり\n",
+                             qmax, 2k_max)
+
+    open(filename, "w") do io
+        @printf(io, "x, theta, G_rho, g_rho, G_zz")
+        for a in 1:3, b in 1:3
+            @printf(io, ", n%d%d", a, b)
+        end
+        @printf(io, "\n")
+        for ix in 1:nx
+            @printf(io, "%.6f, %.6f, %.10e, %.10e, %.10e",
+                    x[ix], x[ix] / R, Gρ[ix], gρ[ix], Gzz[ix])
+            for a in 1:3, b in 1:3
+                @printf(io, ", %.10e", n[ix, a, b])
+            end
+            @printf(io, "\n")
         end
     end
-    
-    @printf("n11_diag, n22_diag, n33_diag, max_correlation,\n") 
-    @printf("%6.3f, %6.3f, %6.3f, %6.3f, \n", n11_diag, n22_diag, n33_diag, maximum(abs.(cor11_x_vec - cor33_x_vec)))
-    
-    return nothing
+    return (x = x, n = n, Gρ = Gρ, gρ = gρ, Gzz = Gzz)
 end
 
 # 実行
