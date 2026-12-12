@@ -193,7 +193,7 @@ function main(args)
     r     = getf(d, "ratio", 0.0)
     h     = getf(d, "h", 1.0)
     Mz    = geti(d, "Mz", 0)
-    L     = haskey(d, "LperN") ? getf(d, "LperN", 0.0) * N : getf(d, "L", 4π)
+    L     = haskey(d, "LperN") ? getf(d, "LperN", 0.0) * N : getf(d, "L", 2π)
     do_k1 = getb(d, "k1", true)
     do_ch = getb(d, "channel", false)
     do_ws = getb(d, "wsym", false)
@@ -204,7 +204,7 @@ function main(args)
     if haskey(d, "c2")
         c2 = getf(d, "c2", 0.0)
     else
-        c2 = getf(d, "u0", 3.0) / (2 - r)
+        c2 = getf(d, "u0", 4.0) / (2 - r)
     end
     c0 = r * c2
 

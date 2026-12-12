@@ -17,8 +17,8 @@ JULIA   ?= julia
 NS      ?= 4 6 8
 KMAXS   ?= 6
 RATIOS  ?= 0.0 0.2 0.4 0.6 1.0
-U0      ?= 3.0
-L       ?= 12.566370614359172
+U0      ?= 4.0
+L       ?= 6.283185307179586
 LPERN   ?=
 OPTS    ?= k1=true channel=false wsym=false savegs=false
 OUT     ?= ../data/results
@@ -73,7 +73,7 @@ list:
 	@printf '%s\n' $(TARGETS)
 
 exact:
-    julia ./exacts/ed_main.jl
+	julia ./ed_main.jl
 
 clean:
 	rm -rf $(OUT)
