@@ -1,6 +1,7 @@
 export JULIA_CUDA_MEMORY_POOL:=none
 
-JULIA ?= julia
+JULIA ?= julia --project
+ED_JULIA ?= julia --project=..
 K     := 5
 C1    := 0.2
 
@@ -65,25 +66,25 @@ clean:
 # --- ED (delegated to exacts/Makefile) ---
 
 ed:
-	$(MAKE) -C exacts all
+	$(MAKE) -C exacts JULIA="$(ED_JULIA)" all
 
 ed-scan:
-	$(MAKE) -C exacts scan
+	$(MAKE) -C exacts JULIA="$(ED_JULIA)" scan
 
 ed-summary:
-	$(MAKE) -C exacts summary
+	$(MAKE) -C exacts JULIA="$(ED_JULIA)" summary
 
 ed-fidelity:
-	$(MAKE) -C exacts fidelity
+	$(MAKE) -C exacts JULIA="$(ED_JULIA)" fidelity
 
 ed-check:
-	$(MAKE) -C exacts check
+	$(MAKE) -C exacts JULIA="$(ED_JULIA)" check
 
 ed-exact:
-	$(MAKE) -C exacts exact
+	$(MAKE) -C exacts JULIA="$(ED_JULIA)" exact
 
 ed-list:
-	$(MAKE) -C exacts list
+	$(MAKE) -C exacts JULIA="$(ED_JULIA)" list
 
 ed-clean:
-	$(MAKE) -C exacts clean
+	$(MAKE) -C exacts JULIA="$(ED_JULIA)" clean
