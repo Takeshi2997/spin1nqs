@@ -11,17 +11,18 @@ ed_scan.jl : ダイマー気体／ダイマーソリトンの境界探し用 ED�
   ratio=0.0      物理的な c0/c2（2 未満。一重項が引力）
   u0=3.0         |u0| = |c0 - 2c2| を固定して c2 = u0/(2 - ratio), c0 = ratio*c2 とする
   c2=            指定すると |u0| 固定の代わりに c2 を固定（c0 = ratio*c2）
-  L=4π           周長。LperN を指定すると L = LperN*N（密度一定）
+  L=2π           周長。LperN を指定すると L = LperN*N（密度一定）
   h=1.0          ħ²/2m
   Mz=0           M_z セクター
   k1=true        全運動量 K=1 セクターの最低エネルギーも計算（回転子判定）
   channel=false  スピン交換込みの相関を計算し、補正後の g0(0)/g2(0) を出す（重い）
   wsym=false     w_sym を計算（重い）
+  renorm=true    false にすると裸の結合（c0, c2 をそのまま）で計算（くりこみの検証用）
   savegs=false   基底状態ベクトルを <outfile 拡張子なし>_gs.jls に保存（忠実度感受率用）
   outfile=results/N{N}_k{kmax}_r{ratio}.csv
 
 結合定数は cutoff_renormalization.md の方法で自動的にくりこむ
-（一重項: 二体束縛エネルギーに合わせる。五重項: 斥力なら閾値、引力なら束縛エネルギーに合わせる）。
+（各チャネルで、環上の 2 粒子の厳密な最低エネルギーを再現するように裸の結合を決める）。
 =#
 
 using SparseArrays
@@ -57,22 +58,47 @@ getb(d, k, def::Bool)    = haskey(d, k) ? parse(Bool, d[k]) : def
 """対 (ℓ, -ℓ) の相対運動エネルギー ε_ℓ = 2h (2πℓ/L)²"""
 pair_kinetic(l, L, h) = 2h * (2π * l / L)^2
 
+"""1 変数の二分法（f(a) と f(b) の符号が異なること）"""
+function bisect(f, a, b; tol = 1e-15, maxit = 300)
+    fa = f(a)
+    for _ in 1:maxit
+        m = (a + b) / 2
+        fm = f(m)
+        (sign(fm) == sign(fa)) ? (a = m; fa = fm) : (b = m)
+        abs(b - a) < tol * max(1.0, abs(m)) && break
+    end
+    return (a + b) / 2
+end
+
+"""
+周長 L の環上の 2 粒子（全運動量 0）の最低エネルギー（連続系の厳密解）。
+  u < 0: 束縛状態  κ tanh(κL/2) = |u|/(4h),  E = -2hκ²
+  u > 0: 散乱状態  k tan (kL/2) =  u /(4h),  E = +2hk²   (0 < k < π/L)
+"""
+function ring_two_body_energy(u::Float64, L::Float64, h::Float64)
+    u == 0.0 && return 0.0
+    if u < 0
+        κ = bisect(k -> k * tanh(k * L / 2) - abs(u) / (4h), 1e-14, abs(u) / (4h) + 10 / L)
+        return -2h * κ^2
+    else
+        k = bisect(k -> k * tan(k * L / 2) - u / (4h), 1e-14, (π / L) * (1 - 1e-14))
+        return 2h * k^2
+    end
+end
+
 """
 物理的なチャネル結合 u から裸の結合 u_bare を求める。
-  u < 0（束縛状態あり）: 切断した和で二体束縛エネルギー E_b = u²/(8h) を再現
-  u > 0（斥力）        : 1/u_b = 1/u + (1/L) Σ_{|ℓ|>ℓc} 1/ε_ℓ（閾値で合わせる）
+切断した空間の 2 粒子の固有値条件 1 = -(u_b/L) Σ_{|ℓ|≤ℓc} 1/(ε_ℓ - E) に、
+環上の厳密な 2 粒子エネルギー E を代入して u_b を決める：
+    u_b = -L / Σ_{|ℓ|≤ℓc} 1/(ε_ℓ - E)
+⇔ 1/u_b = 1/u + (1/L) Σ_{|ℓ|>ℓc} 1/(ε_ℓ - E)
+これで N=2 の ED は各チャネルで厳密解（をローパスしたもの）を再現する。
+u < 0（束縛）、u > 0（斥力）のどちらにも、また五重項が引力の場合にも使える。
 """
 function bare_coupling(u::Float64, L::Float64, h::Float64, kc::Int)
     u == 0.0 && return 0.0
-    if u < 0
-        Eb = u^2 / (8h)
-        s = sum(1 / (pair_kinetic(l, L, h) + Eb) for l in -kc:kc)
-        return -L / s
-    else
-        tail_l2 = π^2 / 6 - sum((1 / l^2 for l in 1:kc); init = 0.0)   # Σ_{ℓ>ℓc} 1/ℓ²
-        tail = 2 * (L / (2π))^2 / (2h) * tail_l2                         # Σ_{|ℓ|>ℓc} 1/ε_ℓ
-        return 1 / (1 / u + tail / L)
-    end
+    E = ring_two_body_energy(u, L, h)
+    return -L / sum(1 / (pair_kinetic(l, L, h) - E) for l in -kc:kc)
 end
 
 """接触の補正因子 du_bare/du（数値微分。u ≈ 0 では 1）"""
@@ -131,11 +157,16 @@ function density_summary(rho2_q, kc, L, N; nx = 2001)
     x = collect(range(0.0, L / 2, length = nx))
     k = (2π / L) .* collect(q_range)
     W = cis.(-(x * k'))
-    G = real.(W * vec(sum(rho2_q, dims = (2, 3)))) ./ L^2
+    Sq = vec(sum(rho2_q, dims = (2, 3)))          # Σ_ab ρ2(q)（正規順序）
+    G = real.(W * Sq) ./ L^2
     g = G ./ (N * (N - 1) / L^2)
     ih = findfirst(<=(g[1] / 2), g)
     i1 = findfirst(<=(1.0), g)
-    return (g0 = g[1], gL2 = g[end],
+    # 秩序変数：最低波数の密度フーリエ成分  m_n = sqrt(⟨ρ_q ρ_{-q}⟩)/N,  q = 2πn/L
+    #   ⟨ρ_q ρ_{-q}⟩ = N + Σ_ab ρ2(q)   （一様なら m ~ N^{-1/2}、局在したソリトンなら m → |形状因子| = O(1)）
+    m1 = sqrt(max(N + real(Sq[2kc + 2]), 0.0)) / N
+    m2 = sqrt(max(N + real(Sq[2kc + 3]), 0.0)) / N
+    return (g0 = g[1], gL2 = g[end], m1 = m1, m2 = m2,
             xhalf = ih === nothing ? NaN : x[ih],
             xone  = i1 === nothing ? NaN : x[i1])
 end
@@ -198,13 +229,14 @@ function main(args)
     do_ch = getb(d, "channel", false)
     do_ws = getb(d, "wsym", false)
     savegs = getb(d, "savegs", false)
+    do_rn  = getb(d, "renorm", true)
     outfile = get(d, "outfile", @sprintf("results/N%d_k%d_r%.4f.csv", N, kc, r))
 
     r < 2 || error("ratio = c0/c2 は 2 未満にしてください（一重項が引力）")
     if haskey(d, "c2")
         c2 = getf(d, "c2", 0.0)
     else
-        c2 = getf(d, "u0", 4.0) / (2 - r)
+        c2 = getf(d, "u0", 8.0) / (2 - r)
     end
     c0 = r * c2
 
@@ -215,9 +247,12 @@ function main(args)
     say(s) = (print(s); print(logio, s); flush(logio))
 
     rn = renormalize(c0, c2, L, h, kc)
-    Eb_cont = rn.u0 < 0 ? rn.u0^2 / (8h) : NaN
+    if !do_rn   # 裸の結合で計算：くりこみなし、接触補正因子は 1
+        rn = (u0 = rn.u0, u2 = rn.u2, u0b = rn.u0, u2b = rn.u2, c0b = c0, c2b = c2, d0 = 1.0, d2 = 1.0)
+    end
+    E2_ring = ring_two_body_energy(rn.u0, L, h)     # 環上の厳密な 2 粒子（一重項）エネルギー
     say(@sprintf("=== ed_scan  %s ===\n", Dates.format(now(), "yyyy-mm-dd HH:MM:SS")))
-    say(@sprintf("N=%d kmax=%d L=%.6f h=%.3f Mz=%d  ratio=c0/c2=%.6f\n", N, kc, L, h, Mz, r))
+    say(@sprintf("N=%d kmax=%d L=%.6f h=%.3f Mz=%d  ratio=c0/c2=%.6f  renorm=%s\n", N, kc, L, h, Mz, r, do_rn))
     say(@sprintf("物理: c0=%.6f c2=%.6f  u0=%.6f u2=%.6f  L/a0=%.3f\n",
                  c0, c2, rn.u0, rn.u2, rn.u0 < 0 ? L * abs(rn.u0) / (4h) : NaN))
     say(@sprintf("裸  : c0b=%.6f c2b=%.6f  u0b=%.6f u2b=%.6f  du0b/du0=%.6f du2b/du2=%.6f\n",
@@ -227,7 +262,7 @@ function main(args)
     t0 = time()
     s2 = solve_sector(2, kc, L, h, rn.c0b, rn.c2b, 0, 0; nev = 1)
     E2 = s2.vals[1]
-    say(@sprintf("N=2: E2=%.10f  (連続系の -E_b = %.10f)  [%.1f s]\n", E2, -Eb_cont, time() - t0))
+    say(@sprintf("N=2: E2=%.10f  (環上の厳密解 = %.10f, renorm=true なら一致)  [%.1f s]\n", E2, E2_ring, time() - t0))
 
     # --- N, K = 0
     t0 = time()
@@ -241,8 +276,8 @@ function main(args)
     rho2_q = compute_rho2_fast(s0.gs, s0.basis, s0.index, kc)
     ds = density_summary(rho2_q, kc, L, N)
     pw = pair_weights_q0(s0.gs, s0.basis, s0.index, kc, N)
-    say(@sprintf("gρ(0)=%.6f gρ(L/2)=%.6f x_half=%.4f x(gρ=1)=%.4f  W0=%.6f W2=%.6f F=%.4f  [%.1f s]\n",
-                 ds.g0, ds.gL2, ds.xhalf, ds.xone, pw.W0, pw.W2, pw.F, time() - t0))
+    say(@sprintf("gρ(0)=%.6f gρ(L/2)=%.6f x_half=%.4f x(gρ=1)=%.4f  W0=%.6f W2=%.6f F=%.4f  m1=%.5f m2=%.5f  [%.1f s]\n",
+                 ds.g0, ds.gL2, ds.xhalf, ds.xone, pw.W0, pw.W2, pw.F, ds.m1, ds.m2, time() - t0))
 
     # --- K = 1（回転子判定）
     EK1 = NaN
@@ -284,10 +319,10 @@ function main(args)
 
     dE = E0 - (N / 2) * E2
     header = "N,kmax,L,ratio,c0,c2,u0,u2,c0b,c2b,du0b,du2b,E2,E0,E1,gap,dE,dE_per_dimer," *
-             "EK1,dEK1,rotor,rotor_ratio,grho0,grhoL2,x_half,x_grho1,W0,W2,F,g0g2_raw,g0g2_corr,wsym"
+             "EK1,dEK1,rotor,rotor_ratio,grho0,grhoL2,x_half,x_grho1,W0,W2,F,g0g2_raw,g0g2_corr,wsym,m1,m2"
     vals = (N, kc, L, r, c0, c2, rn.u0, rn.u2, rn.c0b, rn.c2b, rn.d0, rn.d2, E2, E0, E1, E1 - E0,
             dE, dE / (N / 2), EK1, EK1 - E0, rotor, rotor_ratio, ds.g0, ds.gL2, ds.xhalf, ds.xone,
-            pw.W0, pw.W2, pw.F, g0g2_raw, g0g2_corr, wsym)
+            pw.W0, pw.W2, pw.F, g0g2_raw, g0g2_corr, wsym, ds.m1, ds.m2)
     open(outfile, "w") do io
         println(io, header)
         println(io, join((v isa Integer ? string(v) : @sprintf("%.10g", v) for v in vals), ","))
