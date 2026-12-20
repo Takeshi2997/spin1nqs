@@ -7,6 +7,7 @@
 #   make RATIOS="0.1 0.15 0.2 0.25" NS="4 6"     # 走査範囲を上書き
 #   make LPERN=1.5707963267948966                # 密度一定（L = LPERN*N）で計算
 #   make OPTS="k1=true channel=true wsym=true"   # 重い診断量も計算
+#   make RENORM=false          # 裸の結合（くりこみなし）で計算。結果は *_bare フォルダに分かれる
 #   make summary               # 結果を results/summary.csv にまとめる
 #   make fidelity OPTS="k1=false savegs=true"    # 忠実度感受率（savegs=true で計算した後）
 #   make check                 # 小さな系で動作確認
@@ -17,30 +18,32 @@ JULIA   ?= julia
 NS      ?= 4 6 8
 KMAXS   ?= 6
 RATIOS  ?= 0.0 0.2 0.4 0.6 1.0
-U0      ?= 3.0
-L       ?= 12.566370614359172
+U0      ?= 8.0
+L       ?= 6.283185307179586
 LPERN   ?=
+RENORM  ?= true
 OPTS    ?= k1=true channel=false wsym=false savegs=false
 OUT     ?= ../data/results
 
 # 長さの指定（LPERN があれば密度一定、なければ L 固定）
 LARG := $(if $(strip $(LPERN)),LperN=$(LPERN),L=$(L))
 LTAG := $(if $(strip $(LPERN)),LN$(LPERN),L$(L))
+DIR  := $(OUT)/u$(U0)_$(LTAG)$(if $(filter false,$(RENORM)),_bare,)
 
 SRC := ed_scan.jl ed_lib.jl exact_hamiltonian.jl
 
 # 1 点ぶんのターゲットを生成する
 # $(1)=N, $(2)=kmax, $(3)=ratio
 define RUN_template
-$(OUT)/u$(U0)_$(LTAG)/N$(1)_k$(2)_r$(3).csv: $(SRC)
+$(DIR)/N$(1)_k$(2)_r$(3).csv: $(SRC)
 	@mkdir -p $$(dir $$@)
-	$(JULIA) ed_scan.jl N=$(1) kmax=$(2) ratio=$(3) u0=$(U0) $(LARG) $(OPTS) outfile=$$@
-TARGETS += $(OUT)/u$(U0)_$(LTAG)/N$(1)_k$(2)_r$(3).csv
+	$(JULIA) ed_scan.jl N=$(1) kmax=$(2) ratio=$(3) u0=$(U0) $(LARG) renorm=$(RENORM) $(OPTS) outfile=$$@
+TARGETS += $(DIR)/N$(1)_k$(2)_r$(3).csv
 endef
 
 $(foreach n,$(NS),$(foreach k,$(KMAXS),$(foreach r,$(RATIOS),$(eval $(call RUN_template,$(n),$(k),$(r))))))
 
-SUMMARY := $(OUT)/u$(U0)_$(LTAG)/summary.csv
+SUMMARY := $(DIR)/summary.csv
 
 .PHONY: all scan summary fidelity check clean list
 
@@ -56,9 +59,9 @@ summary: $(TARGETS)
 # savegs=true で保存した基底状態から、N・kmax ごとに忠実度感受率を計算
 fidelity:
 	@for n in $(NS); do for k in $(KMAXS); do \
-	  files=$$(ls $(OUT)/u$(U0)_$(LTAG)/N$${n}_k$${k}_r*_gs.jls 2>/dev/null); \
+	  files=$$(ls $(DIR)/N$${n}_k$${k}_r*_gs.jls 2>/dev/null); \
 	  if [ -n "$$files" ]; then \
-	    $(JULIA) fidelity.jl $(OUT)/u$(U0)_$(LTAG)/fidelity_N$${n}_k$${k}.csv $$files; \
+	    $(JULIA) fidelity.jl $(DIR)/fidelity_N$${n}_k$${k}.csv $$files; \
 	  else echo "N=$$n kmax=$$k: *_gs.jls がありません（OPTS に savegs=true を付けて計算してください）"; fi; \
 	done; done
 
@@ -67,13 +70,13 @@ check:
 	@mkdir -p $(OUT)/check
 	$(JULIA) ed_scan.jl N=4 kmax=5 ratio=0.0 c2=2.0 L=$(L) k1=true outfile=$(OUT)/check/A_N4_k5.csv
 	$(JULIA) ed_scan.jl N=4 kmax=5 ratio=1.0 c2=3.0 L=$(L) k1=true outfile=$(OUT)/check/D_N4_k5.csv
-	@echo "期待値: A は E2=-2.0000, dE≈-0.6〜-0.67 / D は E2=-1.1250, dE≈+0.06〜+0.08、どちらも F=0"
+	@echo "期待値: E2 は A で -2.0000、D で -1.1250、どちらも F=0（ΔE は L=2π では未確認）"
+
+exact:
+	$(JULIA) ed_main.jl
 
 list:
 	@printf '%s\n' $(TARGETS)
-
-exact:
-    julia ./exacts/ed_main.jl
 
 clean:
 	rm -rf $(OUT)

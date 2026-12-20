@@ -15,11 +15,11 @@ function main()
     @printf("=== スピン1ボソン 厳密対角化 ===\n")
     k_max = 6
     n_modes = 2 * k_max + 1
-    n_particles = 2
-    L_box = 4 * π
+    n_particles = 4
+    L_box = 2 * π
     hbar2_over_2m = 1.0
     c0 = 0.0
-    c1 = 2.0
+    c1 = 4.0
     target_Mz = 0
     target_P = 0
     constrain_P = true
@@ -28,7 +28,7 @@ function main()
 
     params = SystemParams(k_max, n_modes, L_box, hbar2_over_2m, c0, c1)
 
-    dirname = "./data/" * Dates.format(now(), "yyyymmdd") * "_exact"
+    dirname = "../data/" * Dates.format(now(), "yyyymmdd") * "_exact"
     mkpath(dirname)
     tag = "N$(n_particles)_k$(k_max)_c0$(c0)_c1$(c1)_Mz$(target_Mz)_P$(target_P)_L$(@sprintf("%.3f", L_box))"
     density_file    = dirname * "/density_correlation_" * tag * ".txt"
@@ -120,7 +120,7 @@ rho2_q[qi, s1, s2] = Σ_{m1,m2} ⟨a†_{m1+q,s1} a†_{m2-q,s2} a_{m2,s2} a_{m1
 """
 function compute_rho2_fast(gs::Vector{Float64}, basis, index, k_max)
     n_modes = 2k_max + 1
-    q_range = -2k_max : 2k_max
+    q_range = -2 * k_max : 2 * k_max
     rho2_q = zeros(ComplexF64, length(q_range), 3, 3)
     cell(m, s) = (s - 1) * n_modes + m
     occ = similar(basis[1])
@@ -536,9 +536,9 @@ end
 
 """前回の実空間相関 (C_ss', Cd, CFzFz, CnFz, g2)"""
 function eval_space_correlation(rho2_q, k_max, L_box, n_particles, filename)
-    q_range = -2k_max : 2k_max
+    q_range = -2 * k_max : 2 *k_max
     nq = length(q_range)
-    q0 = 2k_max + 1
+    q0 = 2 * k_max + 1
     fz = (-1.0, 0.0, 1.0)
 
     rho2_nn = zeros(ComplexF64, nq)
