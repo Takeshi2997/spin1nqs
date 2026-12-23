@@ -87,6 +87,9 @@ function parse_commandline()
         "--marshall_sign"
             help = "反強磁性一重項の Marshall 符号 (-1)^{N_+} の有効化 (true / false)"
             arg_type = String
+        "--n_heads"
+            help = "複素 Log-Sum-Exp 出力のヘッド数（既定: config.toml または 1）"
+            arg_type = Int
         "--n_epochs"
             help = "エポック数"
             arg_type = Int
@@ -282,7 +285,11 @@ function main()
             error("--marshall_sign は true または false を指定してください（指定値: $(args["marshall_sign"])）")
         end
     end
+    if args["n_heads"] !== nothing
+        model_config["n_heads"] = args["n_heads"]
+    end
     hidden_dim = model_config["hidden_dim"]
+    n_heads = Int(get(model_config, "n_heads", 1))
     marshall_sign = Bool(get(model_config, "marshall_sign", false))
 
     # IO設定の読み込み
@@ -317,8 +324,8 @@ function main()
     basis = MomentumSpinorBasis(k_max, n_particles, 256, n_walkers)
     initialize_states!(basis, target_Mz, target_P)
 
-    # B. 複素数出力NQSモデルの構築 (出力2ch)
-    nqs_model = build_momentum_nqs(k_max, hidden_dim=hidden_dim)
+    # B. 複素数出力NQSモデルの構築 (出力 2*n_heads ch)
+    nqs_model = build_momentum_nqs(k_max, hidden_dim=hidden_dim, n_heads=n_heads)
     ji = to_gpu(JastrowIndex(3 * (2 * k_max + 1)))
     J = CUDA.zeros(Float32, npair(ji))
     initfilename = args["init"]

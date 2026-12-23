@@ -122,6 +122,7 @@ function main()
     # モデル設定の読み込み
     model_config = config["model"]
     hidden_dim = model_config["hidden_dim"]
+    n_heads = Int(get(model_config, "n_heads", 1))
     marshall_sign = Bool(get(model_config, "marshall_sign", false))
 
     # IO設定の読み込み
@@ -150,8 +151,8 @@ function main()
     basis = MomentumSpinorBasis(k_max, n_particles, 256, n_walkers)
     initialize_states!(basis, target_Mz, target_P)
 
-    # B. 複素数出力NQSモデルの構築 (出力2ch)
-    nqs_model = build_momentum_nqs(k_max, hidden_dim=hidden_dim)
+    # B. 複素数出力NQSモデルの構築 (出力 2*n_heads ch)
+    nqs_model = build_momentum_nqs(k_max, hidden_dim=hidden_dim, n_heads=n_heads)
     ps_cpu, st_cpu = initialize_model(nqs_model, rng)
     e_start = 1
     ## ps_cpu, st_cpu = load_nqs_model("./data/n_scan_20261030/nqs_model_20354_epoch29000.jld2")

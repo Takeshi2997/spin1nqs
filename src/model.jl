@@ -25,8 +25,10 @@ NqsParametersWithJastrow(nqs_params, U, N) = NqsParametersWithJastrow(nqs_params
 
 """
 波数空間のスピン1ボゾン系向けNQSを構築する関数
+- n_heads: 出力の複素 Log-Sum-Exp チャネル数（既定 1 で従来と完全一致。4 以上で符号反転ノードを滑らかに表現可能）
 """
-function build_momentum_nqs(k_max::Int; hidden_dim::Int=32)
+function build_momentum_nqs(k_max::Int; hidden_dim::Int=32, n_heads::Int=1)
+    n_heads >= 1 || error("n_heads は 1 以上を指定してください（指定値: $n_heads）")
     n_modes = 2 * k_max + 1
     input_features = n_modes * 3 # (波数モード数) × (スピン3成分)
     
@@ -42,20 +44,53 @@ function build_momentum_nqs(k_max::Int; hidden_dim::Int=32)
         SkipConnection(Dense(hidden_dim => hidden_dim, tanh_fast), +), 
 
         # 3. 出力層
-        # 各ウォーカーに対して対数振幅 logΨの実部と虚部を出力
-        Dense(hidden_dim => 2) 
+        # 各ヘッド c=1..n_heads について (u_c, v_c) を出力し、log(Σ_c exp(u_c + i v_c)) を構成
+        Dense(hidden_dim => 2 * n_heads) 
     )
 
     return model
 end
 
 """
-モデルの初期化と、GPU(CUDA)への転送準備を行うヘルパー関数
+モデルの初期化と、GPU(CUDA)への転送準備を行うヘルパー関数。
+n_heads > 1 の場合は、初期状態でヘッド 1（位相 0）を優勢にし、
+ヘッド 2（位相 π = 逆符号）以降をやや小さい振幅 (-2.0) に配置して
+初期相殺を防ぎつつ符号反転ノードを即座に学習できるようにする。
 """
 function initialize_model(model, rng::AbstractRNG)
     # Luxでは、パラメータ(ps)と状態(st)を明示的に初期化します
     ps, st = Lux.setup(rng, model)
+    if haskey(ps, :layer_4) && haskey(ps.layer_4, :bias) && length(ps.layer_4.bias) > 2
+        b = ps.layer_4.bias
+        C = length(b) ÷ 2
+        b[1] = 0.0f0;  b[2] = 0.0f0
+        b[3] = -2.0f0; b[4] = Float32(π)
+        for c in 3:C
+            b[2c - 1] = -2.0f0
+            if C == 4
+                b[2c] = c == 3 ? Float32(π / 2) : Float32(-π / 2)
+            else
+                b[2c] = Float32(2π * (c - 2) / (C - 1))
+            end
+        end
+    end
     return ps, st
+end
+
+"""
+出力 [2*C, n_walkers] から複素 Log-Sum-Exp  log(Σ_{c=1}^C exp(u_c + i v_c)) を計算する。
+C == 1 のときは u_1 + i v_1 に厳密一致。
+"""
+function _complex_logsumexp(outputs)
+    if size(outputs, 1) == 2
+        return outputs[1, :] .+ 1.0f0im .* outputs[2, :]
+    end
+    u = outputs[1:2:end, :]                         # [C, nb]
+    v = outputs[2:2:end, :]                         # [C, nb]
+    m = maximum(u; dims = 1)                        # [1, nb]
+    e = exp.((u .- m) .+ 1.0f0im .* v)              # [C, nb] ComplexF32
+    s = sum(e; dims = 1)                            # [1, nb] ComplexF32
+    return vec(m .+ log.(s))                        # [nb]    ComplexF32
 end
 
 """
@@ -63,14 +98,8 @@ end
 """
 function eval_complex_network(model, inputs, ps::ComponentVector, st)
     # 入力は [n_modes, 3, n_walkers] の形状を想定
-    # Lux.apply は [2, n_walkers] の出力を返す（1行目: log|Ψ|の実部、2行目: log|Ψ|の虚部）
     outputs, _ = Lux.apply(model, log.(1 .+ inputs), ps, st)
-    
-    # 複素数の波動関数 Ψ を構築
-    log_psi_real = outputs[1, :]
-    log_psi_imag = outputs[2, :]
-
-    return log_psi_real .+ im .* log_psi_imag
+    return _complex_logsumexp(outputs)
 end
 
 function eval_complex_network_real(model, inputs, ps::ComponentVector, st)
@@ -186,12 +215,8 @@ end
 """
 function eval_complex_network(model, inputs, nqs_params::NqsParametersWithJastrow, st)
     # 入力は [n_modes, 3, n_walkers] の形状を想定
-    # Lux.apply は [2, n_walkers] の出力を返す（1行目: log|Ψ|の実部、2行目: log|Ψ|の虚部）
     outputs, _ = Lux.apply(model, log.(1 .+ inputs), nqs_params.nqs_params, st)
-    
-    # 複素数の波動関数 Ψ を構築
-    log_psi_real = outputs[1, :]
-    log_psi_imag = outputs[2, :]
+    log_psi_nqs = _complex_logsumexp(outputs)
 
     # jastrow_logpsi 内で s = N/3 で1回だけ割る（jastrow_O と同じ s^{-2} スケーリング）
     X = reshape(inputs, :, size(inputs, 3))
@@ -201,10 +226,10 @@ function eval_complex_network(model, inputs, nqs_params::NqsParametersWithJastro
         # 反強磁性スピン1一重項の厳密基準符号 (-1)^{N_+}, N_+ = Σ_l n_{l, +1}
         # inputs の形状は [n_modes, 3, n_walkers]（スピン index 3 が m = +1）
         n_plus = dropdims(sum(@view(inputs[:, 3, :]); dims = 1); dims = 1)
-        log_psi_imag = log_psi_imag .+ Float32(π) .* n_plus
+        return log_psi_nqs .+ log_psi_jastrow .+ (1.0f0im * Float32(π)) .* n_plus
     end
 
-    return log_psi_real .+ im .* log_psi_imag .+ log_psi_jastrow
+    return log_psi_nqs .+ log_psi_jastrow
 end
 
 function eval_complex_network_real(model, inputs, nqs_params::NqsParametersWithJastrow, st)

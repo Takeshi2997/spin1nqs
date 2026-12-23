@@ -102,9 +102,10 @@ using Combinatorics
 ## end
 
 # ============================================================
-# 前向き + 手書き Jacobian (規約B)
+# 前向き + 手書き Jacobian (非共役 O = ∂ log ψ / ∂θ)
 #   inputs  :: AbstractMatrix{Float32} [n_in, nb]
 #   戻り値: Ō [n_params, nb] ComplexF32,  logψ [nb] ComplexF32
+#   n_heads = size(W3, 1) ÷ 2 >= 1（複素 Log-Sum-Exp 出力）に一般対応
 # ============================================================
 function compute_O_bar(inputs::AbstractMatrix{Float32}, ps)
     inputs = log.(1 .+ inputs)
@@ -113,40 +114,57 @@ function compute_O_bar(inputs::AbstractMatrix{Float32}, ps)
     W3 = ps.layer_4.weight;  b3 = ps.layer_4.bias
  
     n_h, n_in = size(W1)
-    n_h2, n_h = size(W2)
+    n_h2, _   = size(W2)
+    n_out, _  = size(W3)
     nb  = size(inputs, 2)
  
     # ---- 前向き ----
-    ## U  = act.(W1 * inputs .+ b1) ## SkipConnection
-    ## H1 = inputs .+ U ## SkipConnection
-    H1  = act.(W1 * inputs .+ b1) 
-    ## H2  = act.(W2 * H1 .+ b2)
-    U  = act.(W2 * H1 .+ b2) ## SkipConnection
-    H2 = U .+ H1 ## SkipConnection
-    out = W3 * H2 .+ b3
-    logψ = ComplexF32.(out[1, :], out[2, :])
-    
-    # ---- 逆向き ----
-    ḡ2 = ComplexF32.(W3[1, :], W3[2, :])
-    ## D̄a = ḡ2 .* ComplexF32.(dact_from_h.(H2))
-    D̄a = ḡ2 .* ComplexF32.(dact_from_h.(U)) ## SkipConnection
-    ## Ḡ1 = transpose(ComplexF32.(W2)) * D̄a
-    Ḡ1 = transpose(ComplexF32.(W2)) * D̄a .+ ḡ2 ## SkipConnection
+    H1  = act.(W1 * inputs .+ b1)
+    U   = act.(W2 * H1 .+ b2)       # SkipConnection
+    H2  = U .+ H1                   # SkipConnection
+    out = W3 * H2 .+ b3             # [2*n_heads, nb]
+
+    Xc  = ComplexF32.(inputs)
+    H1c = ComplexF32.(H1)
+    H2c = ComplexF32.(H2)
+
+    # ---- 出力ヘッド（n_heads = 1 または複素 Log-Sum-Exp）の逆向き ----
+    if n_out == 2
+        logψ = out[1, :] .+ 1.0f0im .* out[2, :]
+        ḡ2 = ComplexF32.(W3[1, :], W3[2, :])            # [n_h2]
+        O_W3 = similar(H2c, ComplexF32, 2 * n_h2, nb)
+        O_W3[1:2:end, :] .= H2c
+        O_W3[2:2:end, :] .= 1.0f0im .* H2c
+        O_b3 = similar(H2c, ComplexF32, 2, nb)
+        O_b3[1, :] .= 1f0 + 0f0im
+        O_b3[2, :] .= 0f0 + 1f0im
+    else
+        u = out[1:2:end, :]                             # [C, nb]
+        v = out[2:2:end, :]                             # [C, nb]
+        m = maximum(u; dims = 1)                        # [1, nb]
+        e = exp.((u .- m) .+ 1.0f0im .* v)              # [C, nb] ComplexF32
+        s = sum(e; dims = 1)                            # [1, nb] ComplexF32
+        logψ = vec(m .+ log.(s))                        # [nb]    ComplexF32
+        w = e ./ s                                      # [C, nb] 複素 softmax 重み
+
+        g_out = similar(w, ComplexF32, n_out, nb)
+        g_out[1:2:end, :] .= w
+        g_out[2:2:end, :] .= 1.0f0im .* w
+
+        ḡ2 = transpose(ComplexF32.(W3)) * g_out         # [n_h2, nb]
+        O_W3 = reshape(reshape(g_out, n_out, 1, nb) .* reshape(H2c, 1, n_h2, nb), n_out * n_h2, nb)
+        O_b3 = g_out                                    # [n_out, nb]
+    end
+ 
+    # ---- 隠れ層の逆向き ----
+    D̄a = ḡ2 .* ComplexF32.(dact_from_h.(U))             # SkipConnection
+    Ḡ1 = transpose(ComplexF32.(W2)) * D̄a .+ ḡ2          # SkipConnection
     D̄1 = Ḡ1 .* ComplexF32.(dact_from_h.(H1))
-    ## D̄1 = Ḡ1 .* ComplexF32.(dact_from_h.(U)) ## SkipConnection
  
-    Xc  = ComplexF32.(inputs); H1c = ComplexF32.(H1); H2c = ComplexF32.(H2)
- 
-    O_W1 = reshape(reshape(D̄1, n_h, 1, nb) .* reshape(Xc,  1, n_in, nb), n_h * n_in, nb)
+    O_W1 = reshape(reshape(D̄1, n_h,  1, nb) .* reshape(Xc,  1, n_in, nb), n_h * n_in,  nb)
     O_b1 = D̄1
     O_W2 = reshape(reshape(D̄a, n_h2, 1, nb) .* reshape(H1c, 1, n_h,  nb), n_h2 * n_h,  nb)
     O_b2 = D̄a
-    O_W3 = similar(H2c, 2 * n_h2, nb)
-    O_W3[1:2:end, :] .= H2c
-    O_W3[2:2:end, :] .= im .* H2c
-    O_b3 = similar(H2c, 2, nb)
-    O_b3[1, :] .= 1f0 + 0f0im
-    O_b3[2, :] .= 0f0 + 1f0im
  
     Ō = vcat(O_W1, O_b1, O_W2, O_b2, O_W3, O_b3)
     return Ō, logψ

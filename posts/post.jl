@@ -106,6 +106,7 @@ function main()
     # モデル設定の読み込み
     model_config = config["model"]
     hidden_dim = model_config["hidden_dim"]
+    n_heads = Int(get(model_config, "n_heads", 1))
     marshall_sign = Bool(get(model_config, "marshall_sign", false))
 
     # ハミルトニアン係数（renorm=true のときは裸の結合 c0b, c1b を渡す）
@@ -129,8 +130,8 @@ function main()
     basis = MomentumSpinorBasis(k_max, n_particles, 256, n_walkers)
     initialize_states!(basis, target_Mz, target_P)
 
-    # B. 複素数出力NQSモデルの構築 (出力2ch)
-    nqs_model = build_momentum_nqs(k_max, hidden_dim=hidden_dim)
+    # B. 複素数出力NQSモデルの構築 (出力 2*n_heads ch)
+    nqs_model = build_momentum_nqs(k_max, hidden_dim=hidden_dim, n_heads=n_heads)
     cp(srcdir * filename, dirname * filename, force=true)
     cp(srcdir * "/config.toml", dirname * "/config.toml", force=true)
     cp(srcdir * "/data.txt", dirname * "/data.txt", force=true)

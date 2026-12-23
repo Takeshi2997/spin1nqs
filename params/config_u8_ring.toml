@@ -41,6 +41,7 @@ n_interval = 16
 
 [model]
 hidden_dim = 128
+n_heads = 4
 marshall_sign = true
 
 [io]

@@ -84,27 +84,29 @@ Random.seed!(20261224)
     end
 end
 
-@testset "2. compute_O_bar と Zygote の一致 (CPU)" begin
+@testset "2. compute_O_bar と Zygote の一致 (CPU, n_heads = 1, 2, 4)" begin
     rng = Xoshiro(456)
     k_max = 2
     n_modes = 2 * k_max + 1
     nb = 4
-    model = build_momentum_nqs(k_max; hidden_dim = 16)
-    ps_raw, st = initialize_model(model, rng)
-    ps = ComponentVector{Float32}(ps_raw)
-    ps .+= 0.05f0 .* randn(rng, Float32, length(ps))
-
     x = Float32.(rand(rng, 0:3, n_modes, 3, nb))
     x_flat = reshape(x, :, nb)
 
-    O_manual, logpsi_manual = compute_O_bar(x_flat, ps)
-    logpsi_lux = eval_complex_network(model, x, ps, st)
-    @test isapprox(logpsi_manual, logpsi_lux; rtol = 1e-5, atol = 1e-5)
+    for n_heads in (1, 2, 4)
+        model = build_momentum_nqs(k_max; hidden_dim = 16, n_heads = n_heads)
+        ps_raw, st = initialize_model(model, rng)
+        ps = ComponentVector{Float32}(ps_raw)
+        ps .+= 0.05f0 .* randn(rng, Float32, length(ps))
 
-    J_re = Zygote.jacobian(p -> eval_complex_network_real(model, x, p, st), ps)[1]
-    J_im = Zygote.jacobian(p -> eval_complex_network_imag(model, x, p, st), ps)[1]
-    O_zygote = transpose(J_re) .+ im .* transpose(J_im)
-    @test isapprox(O_manual, O_zygote; rtol = 1e-4, atol = 1e-4)
+        O_manual, logpsi_manual = compute_O_bar(x_flat, ps)
+        logpsi_lux = eval_complex_network(model, x, ps, st)
+        @test isapprox(logpsi_manual, logpsi_lux; rtol = 1e-5, atol = 1e-5)
+
+        J_re = Zygote.jacobian(p -> eval_complex_network_real(model, x, p, st), ps)[1]
+        J_im = Zygote.jacobian(p -> eval_complex_network_imag(model, x, p, st), ps)[1]
+        O_zygote = transpose(J_re) .+ im .* transpose(J_im)
+        @test isapprox(O_manual, O_zygote; rtol = 1e-4, atol = 1e-4)
+    end
 end
 
 @testset "3. minSR_update の実数返却と Float64 精度 (CPU)" begin
