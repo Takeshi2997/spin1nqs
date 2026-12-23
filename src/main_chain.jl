@@ -51,7 +51,7 @@ function parse_commandline()
     # 設定オブジェクトを作成
     s = ArgParseSettings()
 
-    # 受け付ける引数の定義
+    # 受け付ける引数の定義（未指定時は config.toml の値を継承）
     @add_arg_table! s begin
         "--params"
             help = "パラメータファイル名"
@@ -60,33 +60,45 @@ function parse_commandline()
         "--k_max"
             help = "カットオフモード数"
             arg_type = Int
-            default = 5
         "--n"
             help = "粒子数"
             arg_type = Int
-            default = 8
+        "--c0"
+            help = "密度相互作用係数 c0（物理値）"
+            arg_type = Float64
         "--c1"
-            help = "相互作用係数"
-            arg_type = Float32
-            default = 2.0
+            help = "スピン交換相互作用係数 c1（物理値）"
+            arg_type = Float64
+        "--u0"
+            help = "一重項結合の大きさ U0 = |u0| = (2-r)c1（--ratio と併用）"
+            arg_type = Float64
+        "--ratio"
+            help = "結合比 r = c0 / c1（--u0 と併用）"
+            arg_type = Float64
+        "--L_box"
+            help = "環周長 L（例: 6.283185307179586）"
+            arg_type = Float64
+        "--renorm"
+            help = "2体くりこみの有効化 (true / false)"
+            arg_type = String
+        "--target_P"
+            help = "総運動量セクター P（既定 0、回転子励起なら 1）"
+            arg_type = Int
         "--n_epochs"
             help = "エポック数"
             arg_type = Int
-            default = 10000
         "--epsilon"
             help = "正則化パラメータ"
             arg_type = Float32
-            default = 0.3
         "--beta"
             help = "重点重みパラメータ"
             arg_type = Float32
-            default = 1.0
         "--init"
             help = "初期化ファイル名"
             arg_type = String
             default = ""
         "--out"
-            help = "出力ディレクトリ名"
+            help = "チェックポイント出力ファイル名 (.jld2)"
             arg_type = String
             default = "none"
     end
@@ -100,12 +112,14 @@ include("optimise.jl")
 include("hilbert.jl")
 include("sampler.jl")
 include("physics.jl")
+include("renorm.jl")
 
 using .Model
 using .Optimise
 using .Hilbert
 using .Sampler
 using .Physics
+using .Renorm
 
 function main()
     dirname = "./data/" * "n_scan_" * Dates.format(now(), "yyyymmdd")
@@ -131,28 +145,82 @@ function main()
     # 2. TOMLファイルのパース
     config = TOML.parsefile(config_path)
 
-    # システム設定の読み込み
+    # システム設定の読み込みと CLI 上書き
     sys_config = config["system"]
-    k_max = args["k_max"]
-    config["system"]["k_max"] = k_max
-    n_particles = args["n"]
-    config["system"]["n_particles"] = n_particles
-    L_box = n_particles * Float32(2 * π / 4)
-    hbar2_over_2m = Float32(sys_config["hbar2_over_2m"])
-    c0 = Float32(sys_config["c0"])
-    c1 = Float32(args["c1"])
-    config["system"]["c1"] = c1
-    target_Mz = sys_config["target_Mz"]
+    if args["k_max"] !== nothing
+        sys_config["k_max"] = args["k_max"]
+    end
+    if args["n"] !== nothing
+        sys_config["n_particles"] = args["n"]
+    end
+    if args["L_box"] !== nothing
+        sys_config["L_box"] = args["L_box"]
+    end
+    if args["target_P"] !== nothing
+        sys_config["target_P"] = args["target_P"]
+    end
+    if args["renorm"] !== nothing
+        s_rn = lowercase(strip(args["renorm"]))
+        if s_rn in ("true", "1", "yes")
+            sys_config["renorm"] = true
+        elseif s_rn in ("false", "0", "no")
+            sys_config["renorm"] = false
+        else
+            error("--renorm は true または false を指定してください（指定値: $(args["renorm"])）")
+        end
+    end
 
-    # 学習設定の読み込み
+    # 結合定数の CLI 上書き（--u0/--ratio が指定された場合は (c0, c1) も整合更新）
+    if args["u0"] !== nothing || args["ratio"] !== nothing
+        if args["u0"] !== nothing
+            sys_config["u0"] = args["u0"]
+        end
+        if args["ratio"] !== nothing
+            sys_config["ratio"] = args["ratio"]
+        end
+        haskey(sys_config, "u0") && haskey(sys_config, "ratio") ||
+            error("--u0 と --ratio は両方指定するか、config.toml に片方を記載してください")
+        cc = couplings_from_u0_ratio(sys_config["u0"], sys_config["ratio"])
+        sys_config["c0"] = cc.c0
+        sys_config["c1"] = cc.c1
+    elseif args["c0"] !== nothing || args["c1"] !== nothing
+        delete!(sys_config, "u0")
+        delete!(sys_config, "ratio")
+        if args["c0"] !== nothing
+            sys_config["c0"] = args["c0"]
+        end
+        if args["c1"] !== nothing
+            sys_config["c1"] = args["c1"]
+        end
+    end
+
+    sp = resolve_system_params(sys_config)
+    k_max = sp.k_max
+    n_particles = sp.n_particles
+    L_box = Float32(sp.L_box)
+    hbar2_over_2m = Float32(sp.hbar2_over_2m)
+    c0b = Float32(sp.c0b)
+    c1b = Float32(sp.c1b)
+    target_Mz = sp.target_Mz
+    target_P = sp.target_P
+
+    # 学習設定の読み込みと CLI 上書き
     train_config = config["training"]
+    if args["n_epochs"] !== nothing
+        train_config["n_epochs"] = args["n_epochs"]
+    end
+    if args["epsilon"] !== nothing
+        train_config["epsilon"] = Float64(args["epsilon"])
+    end
+    if args["beta"] !== nothing
+        train_config["beta"] = Float64(args["beta"])
+    end
     chunk = train_config["chunk"]
     n_walkers = train_config["n_walkers"]
     n_thermal = train_config["n_thermal"]
     n_steps = train_config["n_steps"]
     n_interval = train_config["n_interval"]
-    n_epochs = args["n_epochs"]
-    config["system"]["n_epochs"] = n_epochs
+    n_epochs = train_config["n_epochs"]
     learning_rate = Float32(train_config["learning_rate"])
     epsilon = Float32(train_config["epsilon"])
     epsilon2 = Float32(train_config["epsilon2"])
@@ -160,7 +228,7 @@ function main()
     lambda_min = Float32(train_config["lambda_min"])
     clipping_threshold = Float32(train_config["clipping_threshold"])
     beta = Float32(train_config["beta"])
-    q = Float32(train_config["q"])
+    q = Float32(get(train_config, "q", 0.0))
     n_total = n_walkers * n_steps
 
     # モデル設定の読み込み
@@ -172,18 +240,20 @@ function main()
     log_iter = io_config["log_iter"]
     save_iter = io_config["save_iter"]
 
+    config["resolved"] = resolved_dict(sp)
     open(dirname * "/config.toml", "w") do io
         TOML.print(io, config, sorted=true)
     end
+    print_system_summary(stdout, sp)
  
-    # ハミルトニアン係数（接触相互作用）
+    # ハミルトニアン係数（renorm=true のときは裸の結合 c0b, c1b を渡す）
     params = SystemParams(
         k_max,
         2 * k_max + 1,
         L_box,
         hbar2_over_2m,
-        c0,  # c0 (密度相互作用)
-        c1   # c1 (スピン交換相互作用)
+        c0b,  # c0 (密度相互作用)
+        c1b   # c1 (スピン交換相互作用)
     )
 
     rng = Xoshiro(42)
@@ -193,9 +263,9 @@ function main()
     println("環境: ", CUDA.functional() ? "GPU (CUDA)" : "CPU (警告: 動作が遅くなります)")
 
     # === 2. 各種構造体・ネットワークの初期化 ===
-    # A. ヒルベルト空間の確保と初期状態の配置 (M_z=0に固定)
+    # A. ヒルベルト空間の確保と初期状態の配置 (M_z, P に固定)
     basis = MomentumSpinorBasis(k_max, n_particles, 256, n_walkers)
-    initialize_states!(basis, target_Mz)
+    initialize_states!(basis, target_Mz, target_P)
 
     # B. 複素数出力NQSモデルの構築 (出力2ch)
     nqs_model = build_momentum_nqs(k_max, hidden_dim=hidden_dim)

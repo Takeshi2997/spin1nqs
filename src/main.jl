@@ -49,12 +49,14 @@ include("optimise.jl")
 include("hilbert.jl")
 include("sampler.jl")
 include("physics.jl")
+include("renorm.jl")
 
 using .Model
 using .Optimise
 using .Hilbert
 using .Sampler
 using .Physics
+using .Renorm
 
 function main()
     dirname = "./data/" * Dates.format(now(), "yyyymmdd")
@@ -73,21 +75,29 @@ function main()
  
     # === 1. 物理・シミュレーションパラメータの設定 ===
     config_path = length(ARGS) > 0 ? ARGS[1] : "config_local.toml"
-    cp(config_path, dirname * "/config.toml"; force=true)
     println("🔧 Loading configuration from: ", config_path)
     
     # 2. TOMLファイルのパース
     config = TOML.parsefile(config_path)
 
-    # システム設定の読み込み
+    # システム設定の読み込み（L_box / くりこみ / target_P を解決）
     sys_config = config["system"]
-    k_max = sys_config["k_max"]
-    n_particles = sys_config["n_particles"]
-    L_box = n_particles * Float32(2 * π / 4)
-    hbar2_over_2m = Float32(sys_config["hbar2_over_2m"])
-    c0 = Float32(sys_config["c0"])
-    c1 = Float32(sys_config["c1"])
-    target_Mz = sys_config["target_Mz"]
+    sp = resolve_system_params(sys_config)
+    k_max = sp.k_max
+    n_particles = sp.n_particles
+    L_box = Float32(sp.L_box)
+    hbar2_over_2m = Float32(sp.hbar2_over_2m)
+    c0b = Float32(sp.c0b)
+    c1b = Float32(sp.c1b)
+    target_Mz = sp.target_Mz
+    target_P = sp.target_P
+
+    # 解決済みの裸結合等も記録して config.toml を保存（post.jl から同じ条件を再現可能）
+    config["resolved"] = resolved_dict(sp)
+    open(dirname * "/config.toml", "w") do io
+        TOML.print(io, config, sorted=true)
+    end
+    print_system_summary(stdout, sp)
 
     # 学習設定の読み込み
     train_config = config["training"]
@@ -104,7 +114,7 @@ function main()
     lambda_min = Float32(train_config["lambda_min"])
     clipping_threshold = Float32(train_config["clipping_threshold"])
     beta = Float32(train_config["beta"])
-    q = Float32(train_config["q"])
+    q = Float32(get(train_config, "q", 0.0))
     n_total = n_walkers * n_steps
 
     # モデル設定の読み込み
@@ -116,14 +126,14 @@ function main()
     log_iter = io_config["log_iter"]
     save_iter = io_config["save_iter"]
 
-    # ハミルトニアン係数（接触相互作用）
+    # ハミルトニアン係数（renorm=true のときは裸の結合 c0b, c1b を渡す）
     params = SystemParams(
         k_max,
         2 * k_max + 1,
         L_box,
         hbar2_over_2m,
-        c0,  # c0 (密度相互作用)
-        c1   # c1 (スピン交換相互作用)
+        c0b,  # c0 (密度相互作用)
+        c1b   # c1 (スピン交換相互作用)
     )
 
     rng = Xoshiro(42)
@@ -133,9 +143,9 @@ function main()
     println("環境: ", CUDA.functional() ? "GPU (CUDA)" : "CPU (警告: 動作が遅くなります)")
 
     # === 2. 各種構造体・ネットワークの初期化 ===
-    # A. ヒルベルト空間の確保と初期状態の配置 (M_z=0に固定)
+    # A. ヒルベルト空間の確保と初期状態の配置 (M_z, P に固定)
     basis = MomentumSpinorBasis(k_max, n_particles, 256, n_walkers)
-    initialize_states!(basis, target_Mz)
+    initialize_states!(basis, target_Mz, target_P)
 
     # B. 複素数出力NQSモデルの構築 (出力2ch)
     nqs_model = build_momentum_nqs(k_max, hidden_dim=hidden_dim)

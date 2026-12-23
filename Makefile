@@ -12,7 +12,7 @@ help:
 	@echo "=== NQS / post / tests (run from project root) ==="
 	@echo "  make main          Run NQS training (src/main.jl)"
 	@echo "  make chain         Run N-scan chain (src/main_chain.jl)"
-	@echo "  make post          Run post-processing (posts/post.jl)"
+	@echo "  make post          Run post-processing (posts/post.jl; optional SRC=dir EPOCH=n)"
 	@echo "  make postcompare   Compare NQS and ED (posts/post_compare.jl)"
 	@echo "  make test          Run regression tests (tests/runtests.jl)"
 	@echo "  make compare       Run tests/ed_from_kernel.jl"
@@ -45,7 +45,7 @@ data/ckpt_N12.jld2: data/ckpt_N8.jld2
 chain: data/ckpt_N12.jld2
 
 post:
-	$(JULIA) posts/post.jl
+	$(JULIA) posts/post.jl $(SRC) $(EPOCH)
 
 postcompare:
 	$(JULIA) posts/post_compare.jl ./params/config_server.toml

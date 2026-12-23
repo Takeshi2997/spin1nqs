@@ -31,20 +31,38 @@ include("../src/hilbert.jl")
 include("../src/model.jl")
 include("../src/sampler.jl")
 include("../src/physics.jl")
+include("../src/renorm.jl")
 
 using .Hilbert
 using .Model
 using .Sampler
 using .Physics
+using .Renorm
+
+"""srcdir 内から <prefix>*_epoch<epoch>.jld2 を自動検出する"""
+function find_checkpoint(srcdir::AbstractString, prefix::AbstractString, epoch::Int)
+    suffix = "_epoch$(epoch).jld2"
+    matches = filter(f -> startswith(f, prefix) && endswith(f, suffix), readdir(srcdir))
+    isempty(matches) && error("チェックポイントが見つかりません: $(srcdir)/$(prefix)*$(suffix)")
+    length(matches) > 1 && error("複数のチェックポイントが一致しました: $(matches)")
+    return "/" * matches[1]
+end
 
 function main()
-    srcday = "n_scan_20261028"
-    srcdir = "./data/.old/" * srcday
-    epoch = 50000
-    filename = "/nqs_model_18818_epoch" * string(epoch) * ".jld2"
-    filename_jastrow = "/jastrow_120_epoch" * string(epoch) * ".jld2"
+    if length(ARGS) >= 2
+        srcdir = rstrip(ARGS[1], ['/', '\\'])
+        epoch = parse(Int, ARGS[2])
+        srcday = basename(srcdir)
+        dirname = length(ARGS) >= 3 ? ARGS[3] : "./data/" * srcday * "_estimated"
+    else
+        srcday = "n_scan_20261028"
+        srcdir = "./data/.old/" * srcday
+        epoch = 50000
+        dirname = "./data/" * srcday * "_estimated"
+    end
+    filename = find_checkpoint(srcdir, "nqs_model_", epoch)
+    filename_jastrow = find_checkpoint(srcdir, "jastrow_", epoch)
 
-    dirname = "./data/" * srcday * "_estimated"
     if !isdir(dirname)
         mkpath(dirname)
     end
@@ -56,15 +74,20 @@ function main()
     # 2. TOMLファイルのパース
     config = TOML.parsefile(config_path)
 
-    # システム設定の読み込み
+    # システム設定の読み込み（L_box / くりこみ / target_P を学習時と同一規則で解決）
     sys_config = config["system"]
-    k_max = sys_config["k_max"]
-    n_particles = sys_config["n_particles"]
-    L_box = n_particles * 2 * π / 4
-    hbar2_over_2m = Float32(sys_config["hbar2_over_2m"])
-    c0 = Float32(sys_config["c0"])
-    c1 = Float32(sys_config["c1"])
-    target_Mz = sys_config["target_Mz"]
+    sp = resolve_system_params(sys_config)
+    k_max = sp.k_max
+    n_particles = sp.n_particles
+    L_box_f64 = sp.L_box
+    L_box = Float32(L_box_f64)
+    hbar2_over_2m = Float32(sp.hbar2_over_2m)
+    c0b = Float32(sp.c0b)
+    c1b = Float32(sp.c1b)
+    target_Mz = sp.target_Mz
+    target_P = sp.target_P
+
+    print_system_summary(stdout, sp)
 
     # 推定設定の読み込み
     estimate_config = config["estimate"]
@@ -78,20 +101,20 @@ function main()
     # 学習時設定の読み込み
     train_config = config["training"]
     beta = Float32(train_config["beta"])
-    q = Float32(train_config["q"])
+    q = Float32(get(train_config, "q", 0.0))
 
     # モデル設定の読み込み
     model_config = config["model"]
     hidden_dim = model_config["hidden_dim"]
 
-    # ハミルトニアン係数（接触相互作用）
+    # ハミルトニアン係数（renorm=true のときは裸の結合 c0b, c1b を渡す）
     params = SystemParams(
         k_max,
         2 * k_max + 1,
         L_box,
         hbar2_over_2m,
-        c0,  # c0 (密度相互作用)
-        c1   # c1 (スピン交換相互作用)
+        c0b,  # c0 (密度相互作用)
+        c1b   # c1 (スピン交換相互作用)
     )
 
     rng = Xoshiro(42)
@@ -101,9 +124,9 @@ function main()
     println("環境: ", CUDA.functional() ? "GPU (CUDA)" : "CPU (警告: 動作が遅くなります)")
 
     # === 2. 各種構造体・ネットワークの初期化 ===
-    # A. ヒルベルト空間の確保と初期状態の配置 (M_z=0に固定)
+    # A. ヒルベルト空間の確保と初期状態の配置 (M_z, P に固定)
     basis = MomentumSpinorBasis(k_max, n_particles, 256, n_walkers)
-    initialize_states!(basis, target_Mz)
+    initialize_states!(basis, target_Mz, target_P)
 
     # B. 複素数出力NQSモデルの構築 (出力2ch)
     nqs_model = build_momentum_nqs(k_max, hidden_dim=hidden_dim)
@@ -112,8 +135,9 @@ function main()
     cp(srcdir * "/data.txt", dirname * "/data.txt", force=true)
     ps_cpu, st_cpu = load_nqs_model(dirname * filename)
 
-    filename  = dirname * "/log_epoch" * string(epoch) * ".txt"
-    io = open(filename, "w")
+    log_filename = dirname * "/log_epoch" * string(epoch) * ".txt"
+    io = open(log_filename, "w")
+    print_system_summary(io, sp)
    
     # 重み(ps)と状態(st)をGPUへ転送
     nqs_params = ComponentArray(ps_cpu) |> cu
@@ -129,9 +153,10 @@ function main()
     ## 結合パラメータ
     ps = NqsParametersWithJastrow(nqs_params, U, n_particles)
 
-    # C. サンプラーバッファの確保
+    # C. サンプラーバッファの確保（全 |q| ≤ 2k_max をカバーする上限）
     sampler = MCMCSampler(basis)
-    buffer = PhysicsBuffer(k_max, min(n_particles, 3 * (2 * k_max + 1))^2 * 3 * (2 * k_max + 1), chunk)
+    max_transitions = min(n_particles, 3 * (2 * k_max + 1))^2 * 3 * (4 * k_max + 1)
+    buffer = PhysicsBuffer(k_max, max_transitions, chunk)
  
     # === 3. マルコフ連鎖の熱平衡化（Thermalization） ===
     println("マルコフ連鎖を熱平衡化中 ($(n_thermal) ステップ)...")
@@ -145,7 +170,6 @@ function main()
     # 現在の状態でのネットワーク出力を取得 [2, n_walkers]
     println("サンプリングを実施中...")
     acc_rate = 0f0
-    max_transitions = min(n_particles, 3 * (2 * k_max + 1))^2 * 3 * (4 * k_max + 1)
     blurred_proposed_states = CUDA.zeros(Float32, (2 * k_max + 1), 3, max_transitions, chunk)
     all_states = CUDA.zeros(Float32, (2 * k_max + 1), 3, n_walkers * n_steps)
     all_outputs = CUDA.zeros(ComplexF32, n_walkers * n_steps)
@@ -228,10 +252,17 @@ function main()
     @printf(io, "%10.8f, %10.8f, %10.8f, %10.8f, %10.8f, %6.5f, %6.5f, %6.5f, %6.8f, \n", 
     E_real, E_imag, E_var, S2_real, S2_imag, n1_mean, n2_mean, n3_mean, n_off)
  
-    # 相関関数の評価
+    # 相関関数の評価（Float64 の L_box_f64 を使用して ED と整合させる）
     inputs = Float32.(all_states)
     outputs = eval_complex_network(nqs_model, inputs, ps, st)
-    eval_space_correlation(all_states, outputs, w_lst, k_max, L_box, basis.threads, n_total, chunk, nqs_model, ps, st, dirname, epoch)
+    corr = eval_space_correlation(all_states, outputs, w_lst, k_max, L_box_f64, basis.threads, n_total, chunk, nqs_model, ps, st, dirname, epoch)
+
+    dE = Float64(E_real) - (n_particles / 2.0) * sp.E2_ring
+    dE_per_dimer = dE / (n_particles / 2.0)
+    @printf(io, "grho0, grhoL2, x_half, x_grho1, m1, m1_sq, m2, m2_sq, dE, dE_per_dimer\n")
+    @printf(io, "%.8f, %.8f, %.6f, %.6f, %.8f, %.8f, %.8f, %.8f, %.8f, %.8f\n",
+            corr.grho0, corr.grhoL2, corr.x_half, corr.x_grho1,
+            corr.m1, corr.m1_sq, corr.m2, corr.m2_sq, dE, dE_per_dimer)
 
     println("=== 計算が終了しました ===")
     close(io)
@@ -284,9 +315,14 @@ function eval_space_correlation(states, outputs, w, k_max, L_box, threads, n_tot
     q0   = qmax + 1
     rho2_q[q0, :, :] .= Q0                                       # q = 0 を対角値で置き換え
 
-    # --- チェック
-    npairs  = real(sum(rho2_q[q0, :, :]))
+    # --- チェックおよび秩序変数 m_1, m_2（ED の density_summary と同一定義）
+    Sq = vec(sum(rho2_q, dims = (2, 3)))          # Σ_ab ρ2(q)（正規順序）
+    npairs  = real(Sq[q0])
     maximag = maximum(abs.(imag.(rho2_q)))
+    m1_sq = qmax >= 1 ? max(N + real(Sq[q0 + 1]), 0.0) / N^2 : NaN
+    m1    = isfinite(m1_sq) ? sqrt(m1_sq) : NaN
+    m2_sq = qmax >= 2 ? max(N + real(Sq[q0 + 2]), 0.0) / N^2 : NaN
+    m2    = isfinite(m2_sq) ? sqrt(m2_sq) : NaN
 
     # --- 実空間へ（ED と同じ約束: ψ(x) = L^{-1/2} Σ_k a_k e^{ikx}）
     x  = collect(range(-L_box / 2, L_box / 2, length = nx))     # nx 奇数で x = 0 を含む
@@ -306,11 +342,22 @@ function eval_space_correlation(states, outputs, w, k_max, L_box, threads, n_tot
     gρ = Gρ ./ (N * (N - 1) / L_box^2)
     asym = maximum(abs.(Gρ .- reverse(Gρ)))
     ix0 = (nx + 1) ÷ 2
+    grho0  = gρ[ix0]
+    grhoL2 = gρ[end]
+    x_pos = x[ix0:end]
+    g_pos = gρ[ix0:end]
+    ih = findfirst(<=(grho0 / 2), g_pos)
+    i1 = findfirst(<=(1.0), g_pos)
+    x_half  = ih === nothing ? NaN : x_pos[ih]
+    x_grho1 = i1 === nothing ? NaN : x_pos[i1]
 
     @printf("密度相関のチェック (q の範囲 |q| ≤ %d):\n", qmax)
     @printf("  Σ_ab ρ₂(q=0) = %.6f  (N(N-1) = %d)\n", npairs, N * (N - 1))
     @printf("  max|Im ρ₂(q)| = %.3e,  max|Gρ(x)-Gρ(-x)| = %.3e\n", maximag, asym)
-    @printf("  gρ(0) = %.6f, gρ(L/2) = %.6f\n", gρ[ix0], gρ[end])
+    @printf("  gρ(0) = %.6f, gρ(L/2) = %.6f, x_half = %.4f, x(gρ=1) = %.4f\n",
+            grho0, grhoL2, x_half, x_grho1)
+    @printf("  m1 = %.6f (m1^2 = %.6f), m2 = %.6f (m2^2 = %.6f)\n",
+            m1, m1_sq, m2, m2_sq)
     qmax < 2k_max && @printf("  注意: |q| ≤ %d のみ（全範囲は |q| ≤ %d）。短距離と裾に打ち切りの誤差あり\n",
                              qmax, 2k_max)
 
@@ -329,7 +376,9 @@ function eval_space_correlation(states, outputs, w, k_max, L_box, threads, n_tot
             @printf(io, "\n")
         end
     end
-    return (x = x, n = n, Gρ = Gρ, gρ = gρ, Gzz = Gzz)
+    return (x = x, n = n, Gρ = Gρ, gρ = gρ, Gzz = Gzz,
+            grho0 = grho0, grhoL2 = grhoL2, x_half = x_half, x_grho1 = x_grho1,
+            m1 = m1, m1_sq = m1_sq, m2 = m2, m2_sq = m2_sq)
 end
 
 # 実行
