@@ -47,8 +47,8 @@ end
                 @test rn.u2b == 0.0
             end
 
-            # 有限カットオフで引力一重項は弱く（|u0b| < |u0|）なる
-            @test abs(rn.u0b) < abs(rn.u0)
+            # 有限カットオフでは高運動量モード欠落を補うため裸の引力は強くなる (u0b < u0 < 0)
+            @test rn.u0b < rn.u0 < 0.0
             @test rn.d0 > 0.0
             @test rn.d2 > 0.0
         end
