@@ -122,6 +122,7 @@ function main()
     # モデル設定の読み込み
     model_config = config["model"]
     hidden_dim = model_config["hidden_dim"]
+    marshall_sign = Bool(get(model_config, "marshall_sign", false))
 
     # IO設定の読み込み
     io_config = config["io"]
@@ -173,7 +174,7 @@ function main()
     n_length = nqs_length + npair(ji)
 
     ## 結合パラメータ
-    ps = NqsParametersWithJastrow(nqs_params, U, n_particles)
+    ps = NqsParametersWithJastrow(nqs_params, U, n_particles, marshall_sign)
 
     # C. サンプラーバッファの確保
     sampler = MCMCSampler(basis)
@@ -332,7 +333,7 @@ function main()
         nqs_params .= nqs_params .- lr_cur .* delta_p_nqs
         J .= J .- lr_cur .* delta_p_J
         U = build_U(J, ji)
-        ps = NqsParametersWithJastrow(nqs_params, U, n_particles)
+        ps = NqsParametersWithJastrow(nqs_params, U, n_particles, marshall_sign)
 
         ## report("End")
         ## end

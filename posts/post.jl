@@ -106,6 +106,7 @@ function main()
     # モデル設定の読み込み
     model_config = config["model"]
     hidden_dim = model_config["hidden_dim"]
+    marshall_sign = Bool(get(model_config, "marshall_sign", false))
 
     # ハミルトニアン係数（renorm=true のときは裸の結合 c0b, c1b を渡す）
     params = SystemParams(
@@ -151,7 +152,7 @@ function main()
     U = build_U(J, ji)
 
     ## 結合パラメータ
-    ps = NqsParametersWithJastrow(nqs_params, U, n_particles)
+    ps = NqsParametersWithJastrow(nqs_params, U, n_particles, marshall_sign)
 
     # C. サンプラーバッファの確保（全 |q| ≤ 2k_max をカバーする上限）
     sampler = MCMCSampler(basis)

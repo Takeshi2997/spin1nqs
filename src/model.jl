@@ -17,9 +17,11 @@ save_jastrow, load_jastrow
 
 struct NqsParametersWithJastrow
     nqs_params::ComponentVector{Float32}   # NQSのパラメータ
-    U::AbstractMatrix{Float32}     # ジャストローパラメータ
-    N::Int                         # 系の粒子数
+    U::AbstractMatrix{Float32}             # ジャストローパラメータ
+    N::Int                                 # 系の粒子数
+    marshall_sign::Bool                    # true のとき反強磁性一重項の基準符号 (-1)^{N_+} (+iπ N_+) を付与
 end
+NqsParametersWithJastrow(nqs_params, U, N) = NqsParametersWithJastrow(nqs_params, U, N, false)
 
 """
 波数空間のスピン1ボゾン系向けNQSを構築する関数
@@ -194,6 +196,13 @@ function eval_complex_network(model, inputs, nqs_params::NqsParametersWithJastro
     # jastrow_logpsi 内で s = N/3 で1回だけ割る（jastrow_O と同じ s^{-2} スケーリング）
     X = reshape(inputs, :, size(inputs, 3))
     log_psi_jastrow = jastrow_logpsi(X, nqs_params.U, nqs_params.N / 3)
+
+    if nqs_params.marshall_sign
+        # 反強磁性スピン1一重項の厳密基準符号 (-1)^{N_+}, N_+ = Σ_l n_{l, +1}
+        # inputs の形状は [n_modes, 3, n_walkers]（スピン index 3 が m = +1）
+        n_plus = dropdims(sum(@view(inputs[:, 3, :]); dims = 1); dims = 1)
+        log_psi_imag = log_psi_imag .+ Float32(π) .* n_plus
+    end
 
     return log_psi_real .+ im .* log_psi_imag .+ log_psi_jastrow
 end

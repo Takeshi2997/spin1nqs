@@ -84,6 +84,9 @@ function parse_commandline()
         "--target_P"
             help = "総運動量セクター P（既定 0、回転子励起なら 1）"
             arg_type = Int
+        "--marshall_sign"
+            help = "反強磁性一重項の Marshall 符号 (-1)^{N_+} の有効化 (true / false)"
+            arg_type = String
         "--n_epochs"
             help = "エポック数"
             arg_type = Int
@@ -267,9 +270,20 @@ function main()
     q = Float32(get(train_config, "q", 0.0))
     n_total = n_walkers * n_steps
 
-    # モデル設定の読み込み
+    # モデル設定の読み込みと CLI 上書き
     model_config = config["model"]
+    if args["marshall_sign"] !== nothing
+        s_ms = lowercase(strip(args["marshall_sign"]))
+        if s_ms in ("true", "1", "yes")
+            model_config["marshall_sign"] = true
+        elseif s_ms in ("false", "0", "no")
+            model_config["marshall_sign"] = false
+        else
+            error("--marshall_sign は true または false を指定してください（指定値: $(args["marshall_sign"])）")
+        end
+    end
     hidden_dim = model_config["hidden_dim"]
+    marshall_sign = Bool(get(model_config, "marshall_sign", false))
 
     # IO設定の読み込み
     io_config = config["io"]
@@ -332,7 +346,7 @@ function main()
     st = st_cpu |> cu
 
     ## 結合パラメータ
-    ps = NqsParametersWithJastrow(nqs_params, U, n_particles)
+    ps = NqsParametersWithJastrow(nqs_params, U, n_particles, marshall_sign)
 
     # C. サンプラーバッファの確保
     sampler = MCMCSampler(basis)
@@ -491,7 +505,7 @@ function main()
         nqs_params .= nqs_params .- lr_cur .* delta_p_nqs
         J .= J .- lr_cur .* delta_p_J
         U = build_U(J, ji)
-        ps = NqsParametersWithJastrow(nqs_params, U, n_particles)
+        ps = NqsParametersWithJastrow(nqs_params, U, n_particles, marshall_sign)
 
         ## report("End")
         ## end

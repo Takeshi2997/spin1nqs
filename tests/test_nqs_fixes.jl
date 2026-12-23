@@ -74,6 +74,13 @@ Random.seed!(20261224)
             fd = (f_p .- f_m) ./ (2 * eps)
             @test isapprox(O_J[idx, :], fd; rtol = 1e-3, atol = 1e-4)
         end
+
+        # (c) marshall_sign = true は実部を変えず虚部に +π N_+ を厳密に加える
+        ps_ms = NqsParametersWithJastrow(ps_nqs, U, N, true)
+        lp_ms = eval_complex_network(model, x, ps_ms, st)
+        n_plus = vec(sum(x[:, 3, :]; dims = 1))
+        @test isapprox(real.(lp_ms), real.(lp_full); atol = 1e-6)
+        @test isapprox(imag.(lp_ms) .- imag.(lp_full), Float32(π) .* n_plus; rtol = 1e-5, atol = 1e-5)
     end
 end
 
