@@ -1,6 +1,7 @@
 data/
 data_server/
 scp_data/
+doc/papers/
 *.jld2
 *.out
 calc/**/*.txt

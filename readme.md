@@ -11,11 +11,13 @@
 | `posts/` | NQS 結果の後処理・ED 比較 |
 | `tests/` | 回帰テスト・独立 ED 参照値チェック |
 | `params/` | 設定ファイル（`config_local.toml`, `config_server.toml`） |
-| `report/` | 結果取得・レポート生成 |
+| `report/` | NQS の計算状況をスマホ確認用に取得・レポート生成（`scp_data/` を参照） |
 | `doc/` | 文献・資料 PDF |
 | `notes/` | 研究ノート（Obsidian Vault の片方向ミラー、Git 管理用） |
-| `calc/` | 集計 Excel・補助データ |
-| `data/`, `data_server/`, `scp_data/` | 計算結果・サーバー取得データ（Git 管理外） |
+| `calc/` | Excel で成形・集計したファイル |
+| `data/` | ローカル PC でのテスト実行結果（Git 管理外） |
+| `data_server/` | サーバーからコピーしてきた計算結果（Git 管理外） |
+| `scp_data/` | NQS の計算状況をスマホ確認するために取得したデータ（`report/` から参照、Git 管理外） |
 
 ## 実行方法（プロジェクトルート基準）
 
