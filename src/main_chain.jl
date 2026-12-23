@@ -90,6 +90,12 @@ function parse_commandline()
         "--n_heads"
             help = "複素 Log-Sum-Exp 出力のヘッド数（既定: config.toml または 1）"
             arg_type = Int
+        "--hidden_dim"
+            help = "隠れ層の幅 hidden_dim（既定: config.toml）"
+            arg_type = Int
+        "--e_clip_mad"
+            help = "勾配用 E_loc の MAD クリッピング係数（0 以下で無効、例: 5.0）"
+            arg_type = Float32
         "--n_epochs"
             help = "エポック数"
             arg_type = Int
@@ -246,6 +252,9 @@ function main()
     if args["clip"] !== nothing
         train_config["clipping_threshold"] = Float64(args["clip"])
     end
+    if args["e_clip_mad"] !== nothing
+        train_config["e_clip_mad"] = Float64(args["e_clip_mad"])
+    end
     if args["epsilon"] !== nothing
         train_config["epsilon"] = Float64(args["epsilon"])
     end
@@ -269,6 +278,7 @@ function main()
     decay = Float32(train_config["decay"])
     lambda_min = Float32(train_config["lambda_min"])
     clipping_threshold = Float32(train_config["clipping_threshold"])
+    e_clip_mad = Float32(get(train_config, "e_clip_mad", 0.0))
     beta = Float32(train_config["beta"])
     q = Float32(get(train_config, "q", 0.0))
     n_total = n_walkers * n_steps
@@ -287,6 +297,9 @@ function main()
     end
     if args["n_heads"] !== nothing
         model_config["n_heads"] = args["n_heads"]
+    end
+    if args["hidden_dim"] !== nothing
+        model_config["hidden_dim"] = args["hidden_dim"]
     end
     hidden_dim = model_config["hidden_dim"]
     n_heads = Int(get(model_config, "n_heads", 1))
@@ -489,7 +502,9 @@ function main()
         O_mean = vec(sum(w_lst .* O_lst; dims=1))
         sw = sqrt.(w_lst)
         O = sw .* (O_lst .- reshape(O_mean, 1, :))
-        E = sw .* (E_lst .- ComplexF32(E_mean))
+        E_for_sr = clip_local_energy(E_lst, e_clip_mad)
+        E_sr_mean = sum(w_lst .* E_for_sr)
+        E = sw .* (E_for_sr .- ComplexF32(E_sr_mean))
         O_r = vcat(real.(O), imag.(O))
         E_r = vcat(real.(E), imag.(E))
         delta_p = minSR_update(O_r, E_r, epoch, epsilon, decay, lambda_min)

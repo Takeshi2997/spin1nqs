@@ -84,7 +84,7 @@ Random.seed!(20261224)
     end
 end
 
-@testset "2. compute_O_bar と Zygote の一致 (CPU, n_heads = 1, 2, 4)" begin
+@testset "2. compute_O_bar と Zygote の一致 (CPU, n_heads = 1, 2, 4, 8)" begin
     rng = Xoshiro(456)
     k_max = 2
     n_modes = 2 * k_max + 1
@@ -92,7 +92,7 @@ end
     x = Float32.(rand(rng, 0:3, n_modes, 3, nb))
     x_flat = reshape(x, :, nb)
 
-    for n_heads in (1, 2, 4)
+    for n_heads in (1, 2, 4, 8)
         model = build_momentum_nqs(k_max; hidden_dim = 16, n_heads = n_heads)
         ps_raw, st = initialize_model(model, rng)
         ps = ComponentVector{Float32}(ps_raw)
@@ -125,6 +125,16 @@ end
     lam = max(0.1 * 0.99^1000, 1e-6)
     dp_ref = Float32.((O64' * O64 + lam * I) \ (O64' * E64))
     @test isapprox(dp, dp_ref; rtol = 1e-4, atol = 1e-5)
+
+    # clip_local_energy の検証（外れ値のみクリップ・無効時は不変・定数入力で NaN なし）
+    E_test = ComplexF32.([-33.0, -33.1, -32.9, -33.05, -32.95, 5000.0],
+                         [0.0, 0.01, -0.01, 0.005, -0.005, -3000.0])
+    @test clip_local_energy(E_test, 0.0f0) == E_test
+    E_cl = clip_local_energy(E_test, 5.0f0)
+    @test isapprox(E_cl[1:5], E_test[1:5]; atol = 1e-6)
+    @test real(E_cl[6]) < -32.0f0 && abs(imag(E_cl[6])) < 0.2f0
+    E_const = fill(ComplexF32(-33.0, 0.0), 8)
+    @test clip_local_energy(E_const, 5.0f0) == E_const
 end
 
 if GPU_OK

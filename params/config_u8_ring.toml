@@ -29,19 +29,20 @@ epsilon2 = 0.1
 decay = 0.997
 lambda_min = 0.01
 clipping_threshold = 10.0
+e_clip_mad = 5.0
 beta = 0.7
 q = 0.0
 
 [estimate]
-chunk = 64
+chunk = 32
 n_walkers = 2048
 n_thermal = 1024
 n_steps = 32
 n_interval = 16
 
 [model]
-hidden_dim = 128
-n_heads = 4
+hidden_dim = 256
+n_heads = 8
 marshall_sign = true
 
 [io]

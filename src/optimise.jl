@@ -7,7 +7,7 @@ using Zygote
 using LinearAlgebra
 using Statistics
 
-export compute_SR_update, compute_jacobian, SR_update, compare_SR, compute_O_bar, minSR_update
+export compute_SR_update, compute_jacobian, SR_update, compare_SR, compute_O_bar, minSR_update, clip_local_energy
 
 include("jacobian.jl")
 
@@ -167,6 +167,34 @@ function compute_SR_update(model, ps_flat, st, states, E_loc, epoch, epsilon=0.0
     delta_p = S_reg \ R
 
     return delta_p
+end
+
+"""
+minSR 勾配計算用の局所エネルギー外れ値クリッピング（ロバストな MAD 基準）。
+実部・虚部それぞれ中央値 ± (mad_factor * 1.4826 * MAD) に収める（mad_factor <= 0 で無効）。
+※ 期待値 <E>・VarE のログ出力には生の E_loc を使い、勾配の向きを乱す極端なノード近傍外れ値だけを抑える。
+"""
+function clip_local_energy(E_lst::AbstractVector{ComplexF32}, mad_factor::Real)
+    mad_factor <= 0 && return E_lst
+    E_cpu = Array(E_lst)
+    re = real.(E_cpu)
+    im_ = imag.(E_cpu)
+
+    med_re = median(re)
+    mad_re = median(abs.(re .- med_re))
+    if mad_re > 0f0
+        half_re = Float32(mad_factor * 1.4826) * mad_re
+        re = clamp.(re, med_re - half_re, med_re + half_re)
+    end
+
+    med_im = median(im_)
+    mad_im = median(abs.(im_ .- med_im))
+    if mad_im > 0f0
+        half_im = Float32(mad_factor * 1.4826) * mad_im
+        im_ = clamp.(im_, med_im - half_im, med_im + half_im)
+    end
+
+    return copyto!(similar(E_lst), ComplexF32.(re, im_))
 end
 
 """
