@@ -28,11 +28,12 @@ mutable struct MomentumSpinorBasis
 end
 
 """
-指定された全粒子数 N と 総磁化 M_z を満たす初期状態を生成する
+指定された全粒子数 N・総磁化 M_z・総運動量 P（整数角運動量）を満たす初期状態を生成する
 - basis: MomentumSpinorBasis のインスタンス
 - target_Mz: 目標とする総磁化 M_z の値 (例: 0, -N, +N など)
+- target_P: 目標とする総運動量 P = Σ l * n_{l,s} の値 (既定: 0。回転子励起なら 1)
 """
-function initialize_states!(basis::MomentumSpinorBasis, target_Mz::Int)
+function initialize_states!(basis::MomentumSpinorBasis, target_Mz::Int, target_P::Int = 0)
     N = basis.n_particles
     L = basis.n_modes
     zero = div(L - 1, 2) + 1
@@ -41,8 +42,11 @@ function initialize_states!(basis::MomentumSpinorBasis, target_Mz::Int)
     if abs(target_Mz) > N * 1
         error("総磁化 M_z の絶対値は全磁化 N * 1 を超えることはできません。")
     end
+    if abs(target_P) > N * basis.k_max
+        error("総運動量 P の絶対値 ($(abs(target_P))) は N * k_max ($(N * basis.k_max)) を超えることはできません。")
+    end
     
-    # CPU上で初期状態のベース (L × 3行列) を作成
+    # CPU上で初期状態のベース (L × 3行列) を作成（まず全粒子を l = 0 に配置）
     base_state = zeros(Int32, L, 3)
     base_state[zero, 2] = N - abs(target_Mz)   # sz = 0
     if target_Mz >= 0
@@ -50,6 +54,27 @@ function initialize_states!(basis::MomentumSpinorBasis, target_Mz::Int)
     else
         base_state[zero, 1] = -target_Mz        # sz = -1 (負のMzで負の占有数を書かない)
     end
+
+    # target_P ≠ 0 の場合、スピンを変えずに粒子を l = 0 から l = ±dl へ移して総運動量を合わせる
+    if target_P != 0
+        rem = target_P
+        dir = sign(target_P)
+        for s in (2, 3, 1)
+            while rem != 0 && base_state[zero, s] > 0
+                dl = min(abs(rem), basis.k_max) * dir
+                base_state[zero, s] -= Int32(1)
+                base_state[zero + dl, s] += Int32(1)
+                rem -= dl
+            end
+            rem == 0 && break
+        end
+        @assert rem == 0 "target_P=$target_P の初期状態構築に失敗しました (rem=$rem)"
+    end
+
+    # 保存量の健全性チェック
+    @assert sum(base_state) == N
+    @assert sum((s - 2) * base_state[m, s] for m in 1:L, s in 1:3) == target_Mz
+    @assert sum((m - zero) * base_state[m, s] for m in 1:L, s in 1:3) == target_P
 
     # 作成したベース状態を、全ウォーカー(バッチ)分コピーして3次元配列にする
     # repmatのような操作を行い、CPU上で [L, 3, n_walkers] の配列を作る

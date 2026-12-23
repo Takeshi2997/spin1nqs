@@ -1,0 +1,45 @@
+# L = 2π 固定・U0 = |u0| = 8.0 環上スピン1ボース気体（くりこみ有効）の標準設定
+# 例:
+#   julia --project src/main.jl ./params/config_u8_ring.toml
+#   julia --project src/main_chain.jl --params ./params/config_u8_ring.toml --n 12 --k_max 6 --ratio 0.35 --target_P 0 --n_epochs 30000
+
+[system]
+k_max = 6
+n_particles = 8
+L_box = 6.283185307179586
+hbar2_over_2m = 1.0
+u0 = 8.0
+ratio = 0.0
+renorm = true
+target_Mz = 0
+target_P = 0
+
+[training]
+chunk = 256
+n_walkers = 128
+n_thermal = 512
+n_steps = 16
+n_interval = 8
+n_epochs = 30000
+learning_rate = 0.01
+epsilon = 0.1
+epsilon2 = 0.1
+decay = 0.997
+lambda_min = 0.0001
+clipping_threshold = 10.0
+beta = 0.7
+q = 0.0
+
+[estimate]
+chunk = 256
+n_walkers = 2048
+n_thermal = 1024
+n_steps = 32
+n_interval = 16
+
+[model]
+hidden_dim = 128
+
+[io]
+log_iter = 10
+save_iter = 1000
