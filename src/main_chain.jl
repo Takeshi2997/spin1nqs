@@ -99,6 +99,12 @@ function parse_commandline()
         "--n_epochs"
             help = "エポック数"
             arg_type = Int
+        "--n_walkers"
+            help = "並列ウォーカー数 n_walkers（既定: config.toml）"
+            arg_type = Int
+        "--n_steps"
+            help = "1エポックあたりの収集ステップ数 n_steps（既定: config.toml）"
+            arg_type = Int
         "--lr"
             help = "初期学習率 learning_rate"
             arg_type = Float32
@@ -240,6 +246,12 @@ function main()
     if args["n_epochs"] !== nothing
         train_config["n_epochs"] = args["n_epochs"]
     end
+    if args["n_walkers"] !== nothing
+        train_config["n_walkers"] = args["n_walkers"]
+    end
+    if args["n_steps"] !== nothing
+        train_config["n_steps"] = args["n_steps"]
+    end
     if args["lr"] !== nothing
         train_config["learning_rate"] = Float64(args["lr"])
     end
@@ -342,18 +354,27 @@ function main()
     ji = to_gpu(JastrowIndex(3 * (2 * k_max + 1)))
     J = CUDA.zeros(Float32, npair(ji))
     initfilename = args["init"]
-    j_initfilename = splitext(initfilename)[1] * "_jastrow.jld2"
-    if initfilename == "fresh" || isfile(initfilename) == false
+    if initfilename == "fresh" || isempty(initfilename)
         ps_cpu, st_cpu = initialize_model(nqs_model, rng)
     else
-        ## ps_old, st_old = load_nqs_model(initfilename)
-        ## ps_cpu, st_cpu = expand_params(ps_old, k_max - 1, k_max, nqs_model)
-        ## J_old = load_jastrow(j_initfilename)
-        ## J = expand_jastrow(J_old, k_max - 1, k_max; s_old=(n_particles - 4) / 3, s_new=n_particles / 3) |> cu
+        isfile(initfilename) || error("--init で指定されたファイルが見つかりません: $initfilename")
+        # 対応する Jastrow チェックポイントを自動解決（*_jastrow.jld2 または同ディレクトリの jastrow_*_epoch*.jld2）
+        j_initfilename = splitext(initfilename)[1] * "_jastrow.jld2"
+        if !isfile(j_initfilename)
+            m_ep = match(r"_epoch(\d+)\.jld2$", basename(initfilename))
+            if m_ep !== nothing
+                init_dir = dirname(initfilename)
+                init_dir = isempty(init_dir) ? "." : init_dir
+                suffix = "_epoch$(m_ep.captures[1]).jld2"
+                j_matches = filter(f -> startswith(f, "jastrow_") && endswith(f, suffix), readdir(init_dir))
+                if length(j_matches) == 1
+                    j_initfilename = joinpath(init_dir, j_matches[1])
+                end
+            end
+        end
+        isfile(j_initfilename) || error("対応する Jastrow ファイルが見つかりません: $j_initfilename")
         ps_cpu, st_cpu = load_nqs_model(initfilename)
         J = load_jastrow(j_initfilename) |> cu
-        rm(initfilename)
-        rm(j_initfilename)
     end
     e_start = 1
     nqs_length = Lux.parameterlength(ps_cpu)
