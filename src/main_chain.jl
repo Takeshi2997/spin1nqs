@@ -127,7 +127,11 @@ function parse_commandline()
             help = "重点重みパラメータ"
             arg_type = Float32
         "--init"
-            help = "初期化ファイル名"
+            help = "NN 初期化ファイル名 (.jld2)"
+            arg_type = String
+            default = ""
+        "--init_jastrow"
+            help = "Jastrow 初期化ファイル名 (.jld2、省略時は --init から自動検出)"
             arg_type = String
             default = ""
         "--out"
@@ -358,17 +362,20 @@ function main()
         ps_cpu, st_cpu = initialize_model(nqs_model, rng)
     else
         isfile(initfilename) || error("--init で指定されたファイルが見つかりません: $initfilename")
-        # 対応する Jastrow チェックポイントを自動解決（*_jastrow.jld2 または同ディレクトリの jastrow_*_epoch*.jld2）
-        j_initfilename = splitext(initfilename)[1] * "_jastrow.jld2"
-        if !isfile(j_initfilename)
-            m_ep = match(r"_epoch(\d+)\.jld2$", basename(initfilename))
-            if m_ep !== nothing
-                init_dir = dirname(initfilename)
-                init_dir = isempty(init_dir) ? "." : init_dir
-                suffix = "_epoch$(m_ep.captures[1]).jld2"
-                j_matches = filter(f -> startswith(f, "jastrow_") && endswith(f, suffix), readdir(init_dir))
-                if length(j_matches) == 1
-                    j_initfilename = joinpath(init_dir, j_matches[1])
+        # 対応する Jastrow チェックポイントを解決（--init_jastrow 指定優先、未指定時は自動検出）
+        j_initfilename = args["init_jastrow"]
+        if isempty(j_initfilename)
+            j_initfilename = splitext(initfilename)[1] * "_jastrow.jld2"
+            if !isfile(j_initfilename)
+                m_ep = match(r"_epoch(\d+)\.jld2$", basename(initfilename))
+                if m_ep !== nothing
+                    init_dir = Base.dirname(initfilename)
+                    init_dir = isempty(init_dir) ? "." : init_dir
+                    suffix = "_epoch$(m_ep.captures[1]).jld2"
+                    j_matches = filter(f -> startswith(f, "jastrow_") && endswith(f, suffix), readdir(init_dir))
+                    if length(j_matches) == 1
+                        j_initfilename = joinpath(init_dir, j_matches[1])
+                    end
                 end
             end
         end
