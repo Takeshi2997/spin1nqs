@@ -170,15 +170,15 @@ function main()
     # 現在の状態でのネットワーク出力を取得 [2, n_walkers]
     println("サンプリングを実施中...")
     acc_rate = 0f0
-    blurred_proposed_states = CUDA.zeros(Float32, (2 * k_max + 1), 3, max_transitions, chunk)
+    blurred_proposed_states = q > 0f0 ? CUDA.zeros(Float32, (2 * k_max + 1), 3, max_transitions, chunk) : nothing
     all_states = CUDA.zeros(Float32, (2 * k_max + 1), 3, n_walkers * n_steps)
     all_outputs = CUDA.zeros(ComplexF32, n_walkers * n_steps)
     for step in 1:n_steps
         for _ in 1:n_interval
-            # マルコフ連鎖を1ステップ進める
-            n_accepted = CUDA.zeros(Float32, basis.n_walkers)
-            sample_step!(sampler, basis, n_accepted, nqs_model, k_max, n_particles, ps, st, beta)
-            acc_rate += sum(n_accepted) / basis.n_walkers
+            # マルコフ連鎖を1ステップ進める（事前確保した sampler.accepted を再利用）
+            fill!(sampler.accepted, Int32(0))
+            sample_step!(sampler, basis, sampler.accepted, nqs_model, k_max, n_particles, ps, st, beta)
+            acc_rate += Float32(sum(sampler.accepted)) / basis.n_walkers
         end
         
         all_states[:, :, (step-1)*n_walkers+1 : step*n_walkers] .= basis.states
@@ -190,24 +190,33 @@ function main()
     
     logw_lst = CUDA.zeros(Float32, n_total)
     for c in Iterators.partition(1:n_total, chunk)
-        all_states[:, :, c], logw = blur(
-            all_states[:, :, c], 
-            blurred_proposed_states, 
-            params, 
-            q, 
-            basis.threads, 
-            nqs_model, ps, st
-        ) ## Blur
-        inputs_c = all_states[:, :, c]
-        outputs_c = eval_complex_network(nqs_model, inputs_c, ps, st)
-        all_outputs[c] .= outputs_c
-        ## logw = beta .* real.(outputs_c) ## Reweighting
-        logw_lst[c] = logw
+        if q > 0f0
+            all_states[:, :, c], logw = blur(
+                all_states[:, :, c],
+                blurred_proposed_states,
+                params,
+                q,
+                basis.threads,
+                nqs_model, ps, st;
+                beta = beta
+            )
+            inputs_c = all_states[:, :, c]
+            outputs_c = eval_complex_network(nqs_model, inputs_c, ps, st)
+            all_outputs[c] .= outputs_c
+            logw_lst[c] .= logw
+        else
+            inputs_c = all_states[:, :, c]
+            outputs_c = eval_complex_network(nqs_model, inputs_c, ps, st)
+            all_outputs[c] .= outputs_c
+            logw_lst[c] .= beta .* real.(outputs_c)
+        end
     end
     logw_lst .-= maximum(logw_lst)
     w_lst = exp.(logw_lst)
     w_sum = sum(w_lst)
     w2 = w_sum^2 / sum(w_lst.^2) / n_total
+    @printf(io, "n_eff = %.6f (beta = %.3f, q = %.3f)\n", w2, beta, q)
+    @printf("n_eff = %.6f (beta = %.3f, q = %.3f)\n", w2, beta, q)
 
     E_sum  = 0
     E2_sum = 0
@@ -252,10 +261,8 @@ function main()
     @printf(io, "%10.8f, %10.8f, %10.8f, %10.8f, %10.8f, %6.5f, %6.5f, %6.5f, %6.8f, \n", 
     E_real, E_imag, E_var, S2_real, S2_imag, n1_mean, n2_mean, n3_mean, n_off)
  
-    # 相関関数の評価（Float64 の L_box_f64 を使用して ED と整合させる）
-    inputs = Float32.(all_states)
-    outputs = eval_complex_network(nqs_model, inputs, ps, st)
-    corr = eval_space_correlation(all_states, outputs, w_lst, k_max, L_box_f64, basis.threads, n_total, chunk, nqs_model, ps, st, dirname, epoch)
+    # 相関関数の評価（Float64 の L_box_f64 とチャンク計算済みの all_outputs を使用して OOM を防ぐ）
+    corr = eval_space_correlation(all_states, all_outputs, w_lst, k_max, L_box_f64, basis.threads, n_total, chunk, nqs_model, ps, st, dirname, epoch)
 
     dE = Float64(E_real) - (n_particles / 2.0) * sp.E2_ring
     dE_per_dimer = dE / (n_particles / 2.0)

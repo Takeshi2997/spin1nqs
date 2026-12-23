@@ -108,6 +108,8 @@ function main()
     n_interval = train_config["n_interval"]
     n_epochs = train_config["n_epochs"]
     learning_rate = Float32(train_config["learning_rate"])
+    lr_decay = Float32(get(train_config, "lr_decay", 1.0))
+    lr_min = Float32(get(train_config, "lr_min", 0.0))
     epsilon = Float32(train_config["epsilon"])
     epsilon2 = Float32(train_config["epsilon2"])
     decay = Float32(train_config["decay"])
@@ -177,9 +179,11 @@ function main()
     sampler = MCMCSampler(basis)
     max_transitions = min(n_particles, 3 * (2 * k_max + 1))^2 * 3 * (4 * k_max + 1)
     buffer = PhysicsBuffer(k_max, max_transitions, chunk)
-    blurred_proposed_states = CUDA.zeros(Float32, (2 * k_max + 1), 3, max_transitions, chunk)
     all_states = CUDA.zeros(Float32, (2 * k_max + 1), 3, n_walkers * n_steps)
     all_outputs = CUDA.zeros(ComplexF32, n_walkers * n_steps)
+    logw_lst = CUDA.zeros(Float32, n_total)
+    E_lst = CUDA.zeros(ComplexF32, n_total)
+    O_lst = CUDA.zeros(ComplexF32, n_total, n_length)
  
     # === 3. マルコフ連鎖の熱平衡化（Thermalization） ===
     println("マルコフ連鎖を熱平衡化中 ($(n_thermal) ステップ)...")
@@ -191,6 +195,7 @@ function main()
     ## report("Initialize")
     # === 4. メイン学習ループ ===
     n_clipping = 0
+    gnorm_max = 0f0
     for epoch in e_start:n_epochs
         ## println("########## Epoch Start! ##########")
         ## prof = CUDA.@profile begin
@@ -206,7 +211,7 @@ function main()
         ## report("Sampling")
 
         # B. エネルギー期待値・粒子数期待値の算出
-        logw_lst = CUDA.zeros(Float32, n_total)
+        fill!(logw_lst, 0f0)
         for c in Iterators.partition(1:n_total, chunk)
             ## all_states[:, :, c], logw = blur(
             ##     all_states[:, :, c], 
@@ -227,6 +232,7 @@ function main()
         w_sum = sum(w_lst)
         w2 = w_sum^2 / sum(w_lst.^2) / n_total
 
+        do_log = (epoch % log_iter == 0 || epoch == e_start)
         E_sum  = 0
         E2_sum = 0
         S2_sum = 0
@@ -234,15 +240,12 @@ function main()
         n2_sum = 0
         n3_sum = 0
         np0_sum = 0
-        E_lst = CUDA.zeros(ComplexF32, n_total)
-        O_lst = CUDA.zeros(ComplexF32, n_total, n_length)
         for c in Iterators.partition(1:n_total, chunk)
             inputs_c = all_states[:, :, c]
             outputs_c = all_outputs[c]
 
             ## report("Evaluate network")
             E_loc_c = compute_local_energy(inputs_c, outputs_c, buffer.proposed_states, buffer.matrix_elements, params, basis.threads, nqs_model, ps, st)
-            S2_loc_c = compute_local_S2(inputs_c, outputs_c, n_particles, k_max, basis.threads, nqs_model, ps, st)
             ## report("Compute local Energy")
             ## O_c = compute_jacobian(nqs_model, inputs_c, ps, st)  # [n_params, length(c)]
             inputs_tmp = reshape(inputs_c, (2 * k_max + 1) * 3, :)
@@ -253,34 +256,39 @@ function main()
             w = w_lst[c]
             E_sum  += sum(w .* E_loc_c)
             E2_sum += sum(w .* abs2.(E_loc_c))
-            S2_sum += sum(w .* S2_loc_c)
-            n1_sum += sum(transpose(w) .* inputs_c[:, 1, :])
-            n2_sum += sum(transpose(w) .* inputs_c[:, 2, :])
-            n3_sum += sum(transpose(w) .* inputs_c[:, 3, :])
-            np0_sum += sum(transpose(w) .* inputs_c[k_max + 1, :, :])
+            if do_log
+                S2_loc_c = compute_local_S2(inputs_c, outputs_c, n_particles, k_max, basis.threads, nqs_model, ps, st)
+                S2_sum += sum(w .* S2_loc_c)
+                n1_sum += sum(transpose(w) .* inputs_c[:, 1, :])
+                n2_sum += sum(transpose(w) .* inputs_c[:, 2, :])
+                n3_sum += sum(transpose(w) .* inputs_c[:, 3, :])
+                np0_sum += sum(transpose(w) .* inputs_c[k_max + 1, :, :])
+            end
             E_lst[c] .= E_loc_c
             O_lst[c, :] .= transpose(O_c)
         end
         E_mean  = sum(E_sum)  / w_sum
         E2_mean = sum(E2_sum) / w_sum
-        S2_sum  = sum(S2_sum) / w_sum
 
         E_real = real(ComplexF32(E_mean))
         E_imag = imag(ComplexF32(E_mean))
         E_var  = Float32(E2_mean - abs2(E_mean))
-        S2_real = real(ComplexF32(S2_sum))
-        S2_imag = imag(ComplexF32(S2_sum))
 
-        n1_mean = sum(n1_sum) / w_sum
-        n2_mean = sum(n2_sum) / w_sum
-        n3_mean = sum(n3_sum) / w_sum
-        # l≠0 モードの総占有 = N - (l=0 の占有)。states[k_max+1, :, :] が l=0 の全スピン
-        n_off = n_particles - sum(np0_sum) / w_sum
+        lr_cur = max(learning_rate * lr_decay^(epoch - 1), lr_min)
 
         # C. 進捗の表示
-       if epoch % log_iter == 0 || epoch == e_start
-            @printf("[%s] Epoch %4d | <E> = %10.5f, Var = %6.5f, <S2> = %10.5f, <n1> = %6.3f, <n2> = %6.3f, <n3> = %6.3f, n_off = %6.3f \n", Dates.format(now(), "yyyy-mm-dd HH:MM:SS"), 
-            epoch, E_real, E_var, S2_real, n1_mean, n2_mean, n3_mean, n_off)
+        if do_log
+            S2_mean = sum(S2_sum) / w_sum
+            S2_real = real(ComplexF32(S2_mean))
+            S2_imag = imag(ComplexF32(S2_mean))
+            n1_mean = sum(n1_sum) / w_sum
+            n2_mean = sum(n2_sum) / w_sum
+            n3_mean = sum(n3_sum) / w_sum
+            # l≠0 モードの総占有 = N - (l=0 の占有)。states[k_max+1, :, :] が l=0 の全スピン
+            n_off = n_particles - sum(np0_sum) / w_sum
+
+            @printf("[%s] Epoch %4d | <E> = %10.5f, Var = %6.5f, <S2> = %10.5f, <n1> = %6.3f, <n2> = %6.3f, <n3> = %6.3f, n_off = %6.3f, lr = %.4f, n_clip = %4d, gnorm_max = %7.2f\n", Dates.format(now(), "yyyy-mm-dd HH:MM:SS"), 
+            epoch, E_real, E_var, S2_real, n1_mean, n2_mean, n3_mean, n_off, lr_cur, n_clipping, gnorm_max)
             open(filename, "a") do io
                 @printf(io, "%4d, %.3f, %10.8f, %10.8f, %10.8f, %10.8f, %10.8f, %6.5f, %6.5f, %6.5f, %6.8f, %6.8f, %4d,\n", 
                 epoch, time(), E_real, E_imag, E_var, S2_real, S2_imag, n1_mean, n2_mean, n3_mean, n_off, w2, n_clipping)
@@ -301,7 +309,7 @@ function main()
         O_mean = vec(sum(w_lst .* O_lst; dims=1))
         sw = sqrt.(w_lst)
         O = sw .* (O_lst .- reshape(O_mean, 1, :))
-        E = sw .* (E_lst .- E_real)
+        E = sw .* (E_lst .- ComplexF32(E_mean))
         O_r = vcat(real.(O), imag.(O))
         E_r = vcat(real.(E), imag.(E))
         delta_p = minSR_update(O_r, E_r, epoch, epsilon, decay, lambda_min)
@@ -310,17 +318,19 @@ function main()
         gnorm = sqrt(sum(abs2, delta_p))
         if epoch % log_iter == 0
             n_clipping = 0
+            gnorm_max = 0f0
         end
+        gnorm_max = max(gnorm_max, Float32(gnorm))
         if gnorm > clipping_threshold
-            delta_p .*= 1.0f0 / gnorm
+            delta_p .*= clipping_threshold / gnorm
             n_clipping += 1
         end
         delta_p_nqs = delta_p[1:nqs_length]
         delta_p_J = delta_p[nqs_length+1:end]
         ## println("gnorm = $(gnorm), n_clipping = $(n_clipping)")
         ## println("norm of delta_p_nqs = $(sqrt(sum(abs2, delta_p_nqs))), norm of delta_p_J = $(sqrt(sum(abs2, delta_p_J)))")
-        nqs_params .= nqs_params .- learning_rate .* delta_p_nqs
-        J .= J .- learning_rate .* delta_p_J
+        nqs_params .= nqs_params .- lr_cur .* delta_p_nqs
+        J .= J .- lr_cur .* delta_p_J
         U = build_U(J, ji)
         ps = NqsParametersWithJastrow(nqs_params, U, n_particles)
 

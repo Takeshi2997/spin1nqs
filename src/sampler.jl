@@ -18,6 +18,8 @@ struct MCMCSampler
     current_inputs::CuArray{Float32, 3}       # NN入力用(現在)
     proposed_inputs::CuArray{Float32, 3}      # NN入力用(提案)
     rand_vals::CuArray{Float32, 1}          # 受容判定用の一様乱数バッファ
+    proposal_rand::CuArray{Float32, 2}      # 提案カーネル用の乱数バッファ [4, n_walkers]
+    proposal_tmp::CuArray{Int32, 3}         # 提案カーネル用の作業配列 [n_modes, 3, n_walkers]
 
     function MCMCSampler(basis)
         # ウォーカー数分のメモリを初期化時に「一度だけ」確保する
@@ -27,7 +29,10 @@ struct MCMCSampler
         current_inputs = CUDA.zeros(Float32, size(basis.states))
         proposed_inputs = CUDA.zeros(Float32, size(basis.states))
         rand_vals = CUDA.zeros(Float32, basis.n_walkers)
-        new(proposed_states, accepted, h_factor, current_inputs, proposed_inputs, rand_vals)
+        proposal_rand = CUDA.zeros(Float32, 4, basis.n_walkers)
+        proposal_tmp = CUDA.zeros(Int32, size(basis.states))
+        new(proposed_states, accepted, h_factor, current_inputs, proposed_inputs,
+            rand_vals, proposal_rand, proposal_tmp)
     end
 end
 
@@ -37,7 +42,9 @@ end
 function sample_step!(sampler::MCMCSampler, basis, model, kmax, n_particle, ps, st, beta)
     # 1. 提案状態の生成
     # basis.states に2体散乱を適用し、結果を sampler.proposed_states に書き込む
-    Hilbert.generate_proposal!(basis.states, sampler.proposed_states, sampler.h_factor, kmax, n_particle, basis.threads)
+    Hilbert.generate_proposal!(basis.states, sampler.proposed_states, sampler.h_factor,
+                               sampler.proposal_rand, sampler.proposal_tmp,
+                               kmax, n_particle, basis.threads)
     
     # 2. 波動関数の評価 (Model.jl)
     # NNに入力するため Int32 -> Float32 へ型変換してバッファへコピー
@@ -70,15 +77,13 @@ function sample_step_uniform!(sampler::MCMCSampler, basis, model, kmax, n_partic
     
     # 1. 提案状態の生成
     # basis.states に2体散乱を適用し、結果を sampler.proposed_states に書き込む
-    Hilbert.generate_proposal!(basis.states, sampler.proposed_states, sampler.h_factor, kmax, n_particle, basis.threads)
+    Hilbert.generate_proposal!(basis.states, sampler.proposed_states, sampler.h_factor,
+                               sampler.proposal_rand, sampler.proposal_tmp,
+                               kmax, n_particle, basis.threads)
     
-    # 2. 波動関数の評価 (Model.jl)
-    # NNに入力するため Int32 -> Float32 へ型変換してバッファへコピー
-    sampler.current_inputs .= basis.states
-    sampler.proposed_inputs .= sampler.proposed_states
-
-    log_psi_current_real = CUDA.ones(sizeof(sampler.proposed_inputs)) ## eval_complex_network_real(model, sampler.current_inputs, ps, st)
-    log_psi_proposed_real = CUDA.ones(sizeof(sampler.proposed_inputs)) ## eval_complex_network_real(model, sampler.proposed_inputs, ps, st)
+    # 2. 波動関数の評価 (一様ターゲット ψ = const)
+    log_psi_current_real = CUDA.zeros(Float32, basis.n_walkers)
+    log_psi_proposed_real = CUDA.zeros(Float32, basis.n_walkers)
 
     # 3. メトロポリス判定の準備
     rand!(sampler.rand_vals) # [0, 1) の乱数を生成
@@ -126,7 +131,9 @@ function sample_step!(sampler::MCMCSampler, basis, n_accepted, model, kmax, n_pa
     
     # 1. 提案状態の生成
     # basis.states に2体散乱を適用し、結果を sampler.proposed_states に書き込む
-    Hilbert.generate_proposal!(basis.states, sampler.proposed_states, sampler.h_factor, kmax, n_particle, basis.threads)
+    Hilbert.generate_proposal!(basis.states, sampler.proposed_states, sampler.h_factor,
+                               sampler.proposal_rand, sampler.proposal_tmp,
+                               kmax, n_particle, basis.threads)
     
     # 2. 波動関数の評価 (Model.jl)
     # NNに入力するため Int32 -> Float32 へ型変換してバッファへコピー

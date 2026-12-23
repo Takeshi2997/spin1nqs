@@ -102,30 +102,33 @@ function compute_local_energy(
     ## )
     ## report("Compute Scattering kernel")
     
-    c = maximum(counts)
-    @views matrix_elements = matrix_elements[1:c, :]
+    c = Int(maximum(counts))
+    @assert c <= size(matrix_elements, 1) "PhysicsBuffer の max_transitions が不足しています (必要: $c, 確保: $(size(matrix_elements, 1)))"
+    if c > 0
+        @views matrix_elements = matrix_elements[1:c, :]
 
-    # (B) 提案状態をネットワークに通すため、バッチ次元を平坦化
-    # [n_modes, 3, max_transitions * n_walkers] に変形
-    flat_proposed = reshape(proposed_states[:, :, 1:c, :], params.n_modes, 3, :)
-    
-    # (C) ネットワークで一括評価
-    flat_log_psi_prop = eval_complex_network(model, flat_proposed, ps, st)
-    
-    # (D) 元の形 [max_transitions, n_walkers] に戻す
-    log_psi_prop = reshape(flat_log_psi_prop, c, n_walkers)
-    
-    # (E) 波動関数の比 Ψ(x')/Ψ(x) = exp(log_psi_prop - log_psi_current) を計算し、行列要素と掛ける
-    # Ensure log_psi_current is a 1 x n_walkers row for broadcasting
-    psi_ratio = exp.(log_psi_prop .- reshape(log_psi_current, 1, :))
+        # (B) 提案状態をネットワークに通すため、バッチ次元を平坦化
+        # [n_modes, 3, c * n_walkers] に変形
+        flat_proposed = reshape(proposed_states[:, :, 1:c, :], params.n_modes, 3, :)
 
-    # 相互作用エネルギー E_V = sum_{x'} V_xx' * (Ψ(x')/Ψ(x)) を足し合わせる
-    E_V = sum(matrix_elements .* psi_ratio, dims=1)
+        # (C) ネットワークで一括評価
+        flat_log_psi_prop = eval_complex_network(model, flat_proposed, ps, st)
 
-    # 3. 合計して返す
-    E_loc += dropdims(E_V, dims=1)
+        # (D) 元の形 [c, n_walkers] に戻す
+        log_psi_prop = reshape(flat_log_psi_prop, c, n_walkers)
+
+        # (E) 波動関数の比 Ψ(x')/Ψ(x) = exp(log_psi_prop - log_psi_current) を計算し、行列要素と掛ける
+        # Ensure log_psi_current is a 1 x n_walkers row for broadcasting
+        psi_ratio = exp.(log_psi_prop .- reshape(log_psi_current, 1, :))
+
+        # 相互作用エネルギー E_V = sum_{x'} V_xx' * (Ψ(x')/Ψ(x)) を足し合わせる
+        E_V = sum(matrix_elements .* psi_ratio, dims=1)
+
+        # 3. 合計して返す
+        E_loc += dropdims(E_V, dims=1)
+    end
     ## report("Compute local Energy End")
- 
+
     return E_loc
 end
 
@@ -254,7 +257,7 @@ function _scattering_kernel!(
                 end
             end
         end
-        counts[w] = transition_idx
+        counts[w] = transition_idx - 1
 
         ## # 使わなかった残りのスロットは行列要素を 0 にして無効化する
         ## while transition_idx <= size(matrix_elements, 1)
@@ -469,33 +472,43 @@ function compute_local_S2(
     max_t = 2 * min(n_particles, 3 * n_modes)^2
 
     proposed_states = CUDA.zeros(Float32, n_modes, 3, max_t, n_walkers)
+    proposed_states .= reshape(states, n_modes, 3, 1, :)   # 未使用スロットも現状態で初期化（0 * Inf = NaN 防止）
     matrix_elements = CUDA.zeros(Float32, max_t, n_walkers)
     diag_part       = CUDA.zeros(Float32, n_walkers)
+    counts          = CUDA.zeros(Int32, n_walkers)
 
     blocks = cld(n_walkers, threads)
     @cuda threads=threads blocks=blocks _s2_kernel!(
-        states, proposed_states, matrix_elements, diag_part, n_modes, max_t)
+        states, proposed_states, matrix_elements, diag_part, counts, n_modes, max_t)
 
-    # ψ 比 (相関計算と同じパターン)
-    flat_proposed = reshape(proposed_states, n_modes, 3, :)
+    c = Int(maximum(counts))
+    @assert c <= max_t "compute_local_S2 の max_t が不足しています (必要: $c, 確保: $max_t)"
+    if c == 0
+        return ComplexF32.(diag_part)
+    end
+
+    @views me_active = matrix_elements[1:c, :]
+    # ψ 比 (有効スロット 1:c のみ評価して高速化)
+    flat_proposed = reshape(proposed_states[:, :, 1:c, :], n_modes, 3, :)
     flat_log_psi  = eval_complex_network(model, flat_proposed, ps, st)
-    log_psi_prop  = reshape(flat_log_psi, max_t, n_walkers)
+    log_psi_prop  = reshape(flat_log_psi, c, n_walkers)
     psi_ratio = exp.(log_psi_prop .- reshape(log_psi_current, 1, :))
 
-    offdiag = dropdims(sum(matrix_elements .* psi_ratio, dims = 1), dims = 1)
-    
+    offdiag = dropdims(sum(me_active .* psi_ratio, dims = 1), dims = 1)
+
     return ComplexF32.(diag_part) .+ offdiag
 end
 
 # ============================================================
 # カーネル: 非対角チャネルの列挙
-#   physics.jl の _update_proposed_states! / _calculate_bose_factor を再利用
+#   physics.jl の _apply_transition! / _calculate_bose_factor を再利用
 # ============================================================
 function _s2_kernel!(
     states,             # [n_modes, 3, n_walkers]
     proposed_states,    # [n_modes, 3, max_t, n_walkers]
     matrix_elements,    # [max_t, n_walkers]
     diag_part,          # [n_walkers]
+    counts,             # [n_walkers]
     n_modes::Int,
     max_t::Int,
 )
@@ -528,39 +541,38 @@ function _s2_kernel!(
                 # チャネル1: (0,0) → (−1,+1) と (+1,−1)   [係数 1]
                 if s1 == 2 && s2 == 2
                     for (t1, t2) in ((1, 3), (3, 1))
-                        _update_proposed_states!(proposed_states, states, n_modes,
+                        _apply_transition!(proposed_states,
                             m1, s1, m2, s2, m1, t1, m2, t2, t, w)
-                        matrix_elements[t, w] = _calculate_bose_factor(
-                            proposed_states, factor_annihilate, m1, t1, m2, t2, t, w)
+                        if t <= max_t
+                            matrix_elements[t, w] = _calculate_bose_factor(
+                                proposed_states, factor_annihilate, m1, t1, m2, t2, t, w)
+                        end
                         t += 1
                     end
                 # チャネル2: (∓1,±1) → (0,0)   [係数 1]
                 elseif (s1 == 1 && s2 == 3) || (s1 == 3 && s2 == 1)
-                    _update_proposed_states!(proposed_states, states, n_modes,
+                    _apply_transition!(proposed_states,
                         m1, s1, m2, s2, m1, 2, m2, 2, t, w)
-                    matrix_elements[t, w] = _calculate_bose_factor(
-                        proposed_states, factor_annihilate, m1, 2, m2, 2, t, w)
+                    if t <= max_t
+                        matrix_elements[t, w] = _calculate_bose_factor(
+                            proposed_states, factor_annihilate, m1, 2, m2, 2, t, w)
+                    end
                     t += 1
                 # チャネル3: スピン交換 (0,±1) ↔ (±1,0)   [係数 1]
                 elseif abs(s1 - s2) == 1
-                    _update_proposed_states!(proposed_states, states, n_modes,
+                    _apply_transition!(proposed_states,
                         m1, s1, m2, s2, m1, s2, m2, s1, t, w)
-                    matrix_elements[t, w] = _calculate_bose_factor(
-                        proposed_states, factor_annihilate, m1, s2, m2, s1, t, w)
+                    if t <= max_t
+                        matrix_elements[t, w] = _calculate_bose_factor(
+                            proposed_states, factor_annihilate, m1, s2, m2, s1, t, w)
+                    end
                     t += 1
                 end
                 # 密度型 (スピン不変) は対角に閉形式で計上済み。ここでは列挙しない。
             end
         end
 
-        ## # ---- パディング: ME=0, 提案状態は現在の状態 (ψ比=1 で安全) ----
-        ## while t <= max_t
-        ##     matrix_elements[t, w] = 0.0f0
-        ##     for ss in 1:3, m in 1:n_modes
-        ##         proposed_states[m, ss, t, w] = states[m, ss, w]
-        ##     end
-        ##     t += 1
-        ## end
+        counts[w] = t - 1
     end
     return nothing
 end

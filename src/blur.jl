@@ -68,11 +68,16 @@ function _pick_blurred!(Y, X, Tx, R, q::Float32, k_max::Int)
 end
 
 """
-戻り値: (blurred_states, ω, proposed_states, n_conn, log_psi_real_nb)
-proposed_states は x' の近傍なので、そのまま x' での局所エネルギー計算に使える。
+戻り値: (blurred_states, log_w)
+入力 states が p_β(x) ∝ |ψ(x)|^{2-β} からサンプルされている場合、
+  p_blur(x') ∝ (1-q) |ψ(x')|^{2-β} + q Σ_y |ψ(y)|^{2-β} / T(y)
+に対する重要度重みの対数
+  log w(x') = β Re log ψ(x') - log[(1-q) + q Σ_y |ψ(y)/ψ(x')|^{2-β} / T(y)]
+を返す（β = 0 で旧実装に、q = 0 で β リウェイティングに厳密一致）。
 """
 function blur(states::CuArray{Float32,3}, proposed_states::CuArray{Float32,4},
-              params::SystemParams, q::Float32, threads::Int, model, ps, st)
+              params::SystemParams, q::Float32, threads::Int, model, ps, st;
+              beta::Float32 = 0f0)
     B = size(states, 3); MAXT = size(proposed_states, 3)
     k_max = params.k_max; n_modes = params.n_modes
     blocks = cld(B, threads)
@@ -101,13 +106,14 @@ function blur(states::CuArray{Float32,3}, proposed_states::CuArray{Float32,4},
     lp0 = eval_complex_network_real(model, blurred, ps, st)
     lpn = reshape(eval_complex_network_real(model, flat, ps, st), MAXT, B)
 
-    # 5. ω = 1 / [(1-q) + q Σ_{リスト全項} |ψ(y)/ψ(x')|² / T(y)]   （自己ループ込み）
+    # 5. log w(x') = β lp0 - log[(1-q) + q Σ_{リスト全項} |ψ(y)/ψ(x')|^{2-β} / T(y)]
     valid = reshape(1:MAXT, :, 1) .<= reshape(n_conn, 1, :)
-    d   = ifelse.(valid, 2f0 .* (lpn .- reshape(lp0, 1, :)), -Inf32)   # exp の前でマスク
+    d   = ifelse.(valid, (2f0 - beta) .* (lpn .- reshape(lp0, 1, :)), -Inf32)   # exp の前でマスク
     trm = ifelse.(valid, exp.(d) ./ max.(Tnb, Int32(1)), 0f0)
-    w   = 1f0 ./ ((1 - q) .+ q .* vec(sum(trm; dims = 1)))           # Inf → ω=0 で正しい極限
+    denom = (1f0 - q) .+ q .* vec(sum(trm; dims = 1))
+    logw = beta .* lp0 .- log.(denom)                                           # denom=Inf → logw=-Inf (w=0)
 
-    return blurred, log.(w)
+    return blurred, logw
 end
 
 """

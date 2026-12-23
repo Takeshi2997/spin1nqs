@@ -87,7 +87,27 @@ function initialize_states!(basis::MomentumSpinorBasis, target_Mz::Int, target_P
 end
 
 """
-全ウォーカーに対して、ランダムな2体散乱を提案する関数
+全ウォーカーに対して、ランダムな2体散乱を提案する関数（事前確保バッファ再利用版）
+"""
+function generate_proposal!(
+    states::CuArray{Float32, 3},
+    proposed_states::CuArray{Float32, 3},
+    h_factor::CuArray{Float32, 1},
+    rand_vals::CuArray{Float32, 2},
+    tmp_states::CuArray{Int32, 3},
+    k_max::Int, n_particles::Int, threads::Int
+)
+    n_walkers = size(states, 3)
+    rand!(rand_vals)
+    blocks = ceil(Int, n_walkers / threads)
+    @cuda threads=threads blocks=blocks _proposal_kernel!(
+        states, proposed_states, tmp_states, h_factor, rand_vals, k_max, n_particles
+    )
+    return nothing
+end
+
+"""
+全ウォーカーに対して、ランダムな2体散乱を提案する関数（後方互換ラッパー）
 - states: 現在の状態配列 [n_modes, 3, n_walkers]
 - proposed_states: 提案状態を書き込むための配列（同じサイズ）
 - k_max: カットオフ波数
@@ -95,21 +115,9 @@ end
 function generate_proposal!(states::CuArray{Float32, 3}, proposed_states::CuArray{Float32, 3}, h_factor::CuArray{Float32, 1},
     k_max::Int, n_particles::Int, threads::Int)
     n_walkers = size(states, 3)
-    
-    # 各ウォーカーに対して4つの乱数を用意する
-    # [1]: 粒子1の選択用, [2]: 粒子2の選択用, [3]: 運動量qの選択用, [4]: スピン交換の分岐用
-    rand_vals = CUDA.rand(Float32, 4, n_walkers)
+    rand_vals = CUDA.zeros(Float32, 4, n_walkers)
     tmp_states = CUDA.zeros(Int32, 2 * k_max + 1, 3, n_walkers)
-    
-    blocks = ceil(Int, n_walkers / threads)
-    @cuda threads=threads blocks=blocks _proposal_kernel!(
-        states, proposed_states, tmp_states, h_factor, rand_vals, k_max, n_particles
-    )
-    ## _proposal_kernel!(
-    ##     states, proposed_states, h_factor, rand_vals, k_max
-    ## )
- 
-    return nothing
+    return generate_proposal!(states, proposed_states, h_factor, rand_vals, tmp_states, k_max, n_particles, threads)
 end
 
 """
@@ -171,8 +179,12 @@ function _proposal_kernel!(states, proposed_states, tmp_states, h_factor, rand_v
         end
 
         # 4. 散乱後の波数を計算
+        # ハミルトニアンと整合する全範囲 q ∈ [-2k_max, +2k_max] から対称・一様に選択する。
+        # これにより同スピン異運動量の 2 通り q 縮退が常に範囲内に収まり詳細釣り合いが厳密に成り立つ。
+        # cuRAND の r == 1.0f0 端点もクランプで防ぐ。
         r = rand_vals[4, w]
-        q = floor(Int, r * n_modes) - k_max - 1
+        n_q = 4 * k_max + 1
+        q = min(trunc(Int32, r * n_q), Int32(n_q - 1)) - Int32(2 * k_max)
         k1 = m1 - k_max - 1
         k2 = m2 - k_max - 1
         k1_new = k1 + q

@@ -191,7 +191,8 @@ function eval_complex_network(model, inputs, nqs_params::NqsParametersWithJastro
     log_psi_real = outputs[1, :]
     log_psi_imag = outputs[2, :]
 
-    X = scaled_input(inputs, nqs_params.N / 3)
+    # jastrow_logpsi 内で s = N/3 で1回だけ割る（jastrow_O と同じ s^{-2} スケーリング）
+    X = reshape(inputs, :, size(inputs, 3))
     log_psi_jastrow = jastrow_logpsi(X, nqs_params.U, nqs_params.N / 3)
 
     return log_psi_real .+ im .* log_psi_imag .+ log_psi_jastrow

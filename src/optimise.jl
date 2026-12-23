@@ -171,14 +171,20 @@ end
 
 """
 MinSR 更新方向 δθ (θ ← θ - η δθ)
+T = O * O' の連立方程式は Float64 で解き、小 λ での桁落ち・数値不安定を防ぐ。
+戻り値の要素型は E と同じ（実数 O_r, E_r に対して Float32）にする。
 """
 function minSR_update(O::AbstractMatrix, E::AbstractVector, epoch, epsilon, decay, lambda_min)
-    T = Array(O * O')
-    R = Array(E)
-    lambda = max(epsilon * decay^epoch, lambda_min) 
-    x = (T + lambda .* I) \ R
-    xd = copyto!(similar(E, ComplexF32, length(x)), x)
- 
+    T = Float64.(Array(O * O'))
+    R = Float64.(Array(E))
+    lambda = Float64(max(epsilon * decay^epoch, lambda_min))
+    for i in axes(T, 1)
+        T[i, i] += lambda
+    end
+    F = cholesky(Symmetric(T); check = false)
+    x = issuccess(F) ? (F \ R) : (Symmetric(T) \ R)
+    xd = copyto!(similar(E, eltype(E), length(x)), eltype(E).(x))
+
     return O' * xd
 end
 
