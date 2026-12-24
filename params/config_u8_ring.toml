@@ -41,8 +41,12 @@ n_steps = 32
 n_interval = 16
 
 [model]
+arch = "legacy"
 hidden_dim = 256
 n_heads = 8
+n_blocks = 1
+activation = "tanh"
+use_norm = false
 marshall_sign = true
 
 [io]

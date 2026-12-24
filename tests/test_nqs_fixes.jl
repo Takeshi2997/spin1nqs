@@ -109,6 +109,54 @@ end
     end
 end
 
+@testset "2b. Pre-Norm ResNet (n_blocks, silu/tanh, RMSNorm) と Zygote の一致 (CPU)" begin
+    rng = Xoshiro(654)
+    k_max = 2
+    n_modes = 2 * k_max + 1
+    nb = 4
+    x = Float32.(rand(rng, 0:3, n_modes, 3, nb))
+    x_flat = reshape(x, :, nb)
+
+    configs = [
+        (n_blocks = 1, activation = "tanh", use_norm = false, n_heads = 1),
+        (n_blocks = 2, activation = "tanh", use_norm = true,  n_heads = 4),
+        (n_blocks = 2, activation = "silu", use_norm = false, n_heads = 4),
+        (n_blocks = 3, activation = "silu", use_norm = true,  n_heads = 1),
+        (n_blocks = 3, activation = "silu", use_norm = true,  n_heads = 8),
+    ]
+
+    for cfg in configs
+        model = build_momentum_nqs(k_max;
+            hidden_dim = 16, n_heads = cfg.n_heads,
+            arch = "resnet", n_blocks = cfg.n_blocks,
+            activation = cfg.activation, use_norm = cfg.use_norm)
+        ps_raw, st = initialize_model(model, rng)
+        ps = ComponentVector{Float32}(ps_raw)
+        ps .+= 0.05f0 .* randn(rng, Float32, length(ps))
+
+        O_manual, logpsi_manual = compute_O_bar(x_flat, ps; activation = cfg.activation)
+        logpsi_lux = eval_complex_network(model, x, ps, st)
+        @test isapprox(logpsi_manual, logpsi_lux; rtol = 1e-5, atol = 1e-5)
+
+        J_re = Zygote.jacobian(p -> eval_complex_network_real(model, x, p, st), ps)[1]
+        J_im = Zygote.jacobian(p -> eval_complex_network_imag(model, x, p, st), ps)[1]
+        O_zygote = transpose(J_re) .+ im .* transpose(J_im)
+        @test size(O_manual) == size(O_zygote)
+        @test isapprox(O_manual, O_zygote; rtol = 1e-4, atol = 1e-4)
+    end
+
+    # expand_params の resnet 対応確認（k_max=2 -> 4 でゼロ埋め配置の波動関数が厳密一致）
+    m_old = build_momentum_nqs(2; hidden_dim = 16, n_heads = 4, arch = "resnet", n_blocks = 2, activation = "silu", use_norm = true)
+    m_new = build_momentum_nqs(4; hidden_dim = 16, n_heads = 4, arch = "resnet", n_blocks = 2, activation = "silu", use_norm = true)
+    ps_old_raw, st_old = initialize_model(m_old, rng)
+    ps_old = ComponentVector{Float32}(ps_old_raw)
+    ps_new, st_new = expand_params(ps_old, 2, 4, m_new, rng)
+    x_pad = zeros(Float32, 9, 3, nb)
+    x_pad[3:7, :, :] .= x
+    @test isapprox(eval_complex_network(m_old, x, ps_old, st_old),
+                   eval_complex_network(m_new, x_pad, ps_new, st_new); rtol = 1e-5, atol = 1e-5)
+end
+
 @testset "3. minSR_update の実数返却と Float64 精度 (CPU)" begin
     rng = Xoshiro(789)
     n_s = 40
@@ -233,6 +281,35 @@ if GPU_OK
         lp = eval_complex_network(model, basis.states, ps, st_gpu)
         s2 = compute_local_S2(basis.states, lp, N, k_max, 256, model, ps, st_gpu)
         @test all(isfinite, Array(s2))
+    end
+
+    @testset "7. Pre-Norm ResNet + RMSNorm + SiLU の GPU 動作・スカラアクセス禁止検証 (GPU)" begin
+        CUDA.allowscalar(false)
+        rng = Xoshiro(303)
+        k_max = 3
+        n_modes = 2 * k_max + 1
+        nb = 16
+        x_cpu = Float32.(rand(rng, 0:3, n_modes, 3, nb))
+        x_flat_cpu = reshape(x_cpu, :, nb)
+        x_gpu = cu(x_cpu)
+        x_flat_gpu = cu(x_flat_cpu)
+
+        model = build_momentum_nqs(k_max;
+            hidden_dim = 32, n_heads = 8,
+            arch = "resnet", n_blocks = 3, activation = "silu", use_norm = true)
+        ps_cpu_raw, st_cpu = initialize_model(model, rng)
+        ps_cpu = ComponentVector{Float32}(ps_cpu_raw)
+        ps_gpu = cu(ps_cpu)
+        st_gpu = st_cpu |> cu
+
+        O_cpu, lp_cpu = compute_O_bar(x_flat_cpu, ps_cpu; activation = "silu")
+        O_gpu, lp_gpu = compute_O_bar(x_flat_gpu, ps_gpu; activation = "silu")
+        lp_lux_gpu = eval_complex_network(model, x_gpu, ps_gpu, st_gpu)
+
+        @test isapprox(Array(lp_gpu), lp_cpu; rtol = 1e-5, atol = 1e-5)
+        @test isapprox(Array(lp_lux_gpu), lp_cpu; rtol = 1e-5, atol = 1e-5)
+        @test isapprox(Array(O_gpu), O_cpu; rtol = 1e-4, atol = 1e-4)
+        @test all(isfinite, Array(O_gpu))
     end
 else
     @testset "GPU テスト" begin

@@ -122,8 +122,12 @@ function main()
 
     # モデル設定の読み込み
     model_config = config["model"]
+    arch = String(get(model_config, "arch", "legacy"))
     hidden_dim = model_config["hidden_dim"]
     n_heads = Int(get(model_config, "n_heads", 1))
+    n_blocks = Int(get(model_config, "n_blocks", 1))
+    activation = String(get(model_config, "activation", "tanh"))
+    use_norm = Bool(get(model_config, "use_norm", false))
     marshall_sign = Bool(get(model_config, "marshall_sign", false))
 
     # IO設定の読み込み
@@ -153,7 +157,9 @@ function main()
     initialize_states!(basis, target_Mz, target_P)
 
     # B. 複素数出力NQSモデルの構築 (出力 2*n_heads ch)
-    nqs_model = build_momentum_nqs(k_max, hidden_dim=hidden_dim, n_heads=n_heads)
+    nqs_model = build_momentum_nqs(k_max;
+        hidden_dim = hidden_dim, n_heads = n_heads,
+        arch = arch, n_blocks = n_blocks, activation = activation, use_norm = use_norm)
     ps_cpu, st_cpu = initialize_model(nqs_model, rng)
     e_start = 1
     ## ps_cpu, st_cpu = load_nqs_model("./data/n_scan_20261030/nqs_model_20354_epoch29000.jld2")
@@ -161,6 +167,7 @@ function main()
     ## ps_cpu, st_cpu = expand_params(ps_old, k_max - 1, k_max, nqs_model, rng)
     ## e_start = 3001
     nqs_length = Lux.parameterlength(ps_cpu)
+    println("モデル構成: arch=$(arch), hidden_dim=$(hidden_dim), n_blocks=$(n_blocks), act=$(activation), use_norm=$(use_norm), n_heads=$(n_heads), marshall=$(marshall_sign), params=$(nqs_length)")
 
     # 重み(ps)と状態(st)をGPUへ転送
     nqs_params = ComponentArray(ps_cpu) |> cu
@@ -252,7 +259,7 @@ function main()
             ## report("Compute local Energy")
             ## O_c = compute_jacobian(nqs_model, inputs_c, ps, st)  # [n_params, length(c)]
             inputs_tmp = reshape(inputs_c, (2 * k_max + 1) * 3, :)
-            ON_c, _ = compute_O_bar(inputs_tmp, ps.nqs_params)
+            ON_c, _ = compute_O_bar(inputs_tmp, ps.nqs_params; activation = activation)
             O_c = vcat(ON_c, ComplexF32.(jastrow_O(inputs_tmp, ji, n_particles / 3)))
             ## report("Compute jacobian")
           

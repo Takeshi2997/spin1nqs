@@ -93,6 +93,18 @@ function parse_commandline()
         "--hidden_dim"
             help = "隠れ層の幅 hidden_dim（既定: config.toml）"
             arg_type = Int
+        "--arch"
+            help = "ネットワーク構造 (legacy / resnet)"
+            arg_type = String
+        "--n_blocks"
+            help = "resnet の残差ブロック数（1 以上）"
+            arg_type = Int
+        "--activation"
+            help = "resnet の活性化関数 (tanh / silu)"
+            arg_type = String
+        "--use_norm"
+            help = "resnet の RMSNorm 有効化 (true / false)"
+            arg_type = String
         "--e_clip_mad"
             help = "勾配用 E_loc の MAD クリッピング係数（0 以下で無効、例: 5.0）"
             arg_type = Float32
@@ -317,8 +329,37 @@ function main()
     if args["hidden_dim"] !== nothing
         model_config["hidden_dim"] = args["hidden_dim"]
     end
+    if args["arch"] !== nothing
+        model_config["arch"] = lowercase(strip(args["arch"]))
+    end
+    if args["n_blocks"] !== nothing
+        model_config["n_blocks"] = args["n_blocks"]
+    end
+    if args["activation"] !== nothing
+        model_config["activation"] = lowercase(strip(args["activation"]))
+    end
+    if args["use_norm"] !== nothing
+        s_un = lowercase(strip(args["use_norm"]))
+        if s_un in ("true", "1", "yes")
+            model_config["use_norm"] = true
+        elseif s_un in ("false", "0", "no")
+            model_config["use_norm"] = false
+        else
+            error("--use_norm は true または false を指定してください（指定値: $(args["use_norm"])）")
+        end
+    end
+    # --arch 未指定でも resnet 専用オプションが指定されていれば自動で resnet に切替
+    if args["arch"] === nothing &&
+       (args["n_blocks"] !== nothing || args["activation"] !== nothing || args["use_norm"] !== nothing) &&
+       lowercase(strip(String(get(model_config, "arch", "legacy")))) == "legacy"
+        model_config["arch"] = "resnet"
+    end
+    arch = String(get(model_config, "arch", "legacy"))
     hidden_dim = model_config["hidden_dim"]
     n_heads = Int(get(model_config, "n_heads", 1))
+    n_blocks = Int(get(model_config, "n_blocks", 1))
+    activation = String(get(model_config, "activation", "tanh"))
+    use_norm = Bool(get(model_config, "use_norm", false))
     marshall_sign = Bool(get(model_config, "marshall_sign", false))
 
     # IO設定の読み込み
@@ -354,7 +395,9 @@ function main()
     initialize_states!(basis, target_Mz, target_P)
 
     # B. 複素数出力NQSモデルの構築 (出力 2*n_heads ch)
-    nqs_model = build_momentum_nqs(k_max, hidden_dim=hidden_dim, n_heads=n_heads)
+    nqs_model = build_momentum_nqs(k_max;
+        hidden_dim = hidden_dim, n_heads = n_heads,
+        arch = arch, n_blocks = n_blocks, activation = activation, use_norm = use_norm)
     ji = to_gpu(JastrowIndex(3 * (2 * k_max + 1)))
     J = CUDA.zeros(Float32, npair(ji))
     initfilename = args["init"]
@@ -385,6 +428,7 @@ function main()
     end
     e_start = 1
     nqs_length = Lux.parameterlength(ps_cpu)
+    println("モデル構成: arch=$(arch), hidden_dim=$(hidden_dim), n_blocks=$(n_blocks), act=$(activation), use_norm=$(use_norm), n_heads=$(n_heads), marshall=$(marshall_sign), params=$(nqs_length)")
     U = build_U(J, ji)
     
     n_length = nqs_length + npair(ji)
@@ -470,7 +514,7 @@ function main()
             ## report("Compute local Energy")
             ## O_c = compute_jacobian(nqs_model, inputs_c, ps, st)  # [n_params, length(c)]
             inputs_tmp = reshape(inputs_c, (2 * k_max + 1) * 3, :)
-            ON_c, _ = compute_O_bar(inputs_tmp, ps.nqs_params)
+            ON_c, _ = compute_O_bar(inputs_tmp, ps.nqs_params; activation = activation)
             O_c = vcat(ON_c, ComplexF32.(jastrow_O(inputs_tmp, ji, n_particles / 3)))
             ## report("Compute jacobian")
           

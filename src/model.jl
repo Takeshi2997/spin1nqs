@@ -13,7 +13,43 @@ using Combinatorics
 export build_momentum_nqs, save_nqs_model, load_nqs_model, initialize_model, 
 eval_complex_network, eval_complex_network_real, eval_complex_network_imag, expand_params, expand_jastrow, 
 JastrowIndex, to_gpu, npair, build_U, jastrow_O, jastrow_logpsi, NqsParametersWithJastrow, 
-save_jastrow, load_jastrow
+save_jastrow, load_jastrow, RMSNormLayer, resolve_activation
+
+const RMSNORM_EPS = 1.0f-6
+
+"""
+RMSNorm（Root Mean Square Layer Normalization）層。
+各ウォーカー（列）ごとに隠れ層の二乗平均平方根で割り、学習可能スケール γ を掛ける。
+BatchNorm と異なり配置間の依存を持たないため、波動関数 ψ(x) の独立性を完全に保つ。
+"""
+struct RMSNormLayer <: Lux.AbstractLuxLayer
+    dims::Int
+    eps::Float32
+end
+RMSNormLayer(dims::Int; eps::Float32 = RMSNORM_EPS) = RMSNormLayer(dims, eps)
+
+Lux.initialparameters(::AbstractRNG, l::RMSNormLayer) = (scale = ones(Float32, l.dims),)
+Lux.initialstates(::AbstractRNG, ::RMSNormLayer) = NamedTuple()
+Lux.parameterlength(l::RMSNormLayer) = l.dims
+Lux.statelength(::RMSNormLayer) = 0
+
+function (l::RMSNormLayer)(x::AbstractVecOrMat, ps, st)
+    ms = sum(x .* x; dims = 1) ./ Float32(l.dims)
+    inv_rms = Float32(1) ./ sqrt.(ms .+ l.eps)
+    return ps.scale .* (x .* inv_rms), st
+end
+
+"""活性化関数名 ("tanh" / "silu") を関数オブジェクトに変換する"""
+function resolve_activation(name::AbstractString)
+    s = lowercase(strip(name))
+    if s == "tanh"
+        return tanh_fast
+    elseif s in ("silu", "swish")
+        return swish
+    else
+        error("未対応の活性化関数です: $name（\"tanh\" または \"silu\" を指定してください）")
+    end
+end
 
 struct NqsParametersWithJastrow
     nqs_params::ComponentVector{Float32}   # NQSのパラメータ
@@ -25,53 +61,114 @@ NqsParametersWithJastrow(nqs_params, U, N) = NqsParametersWithJastrow(nqs_params
 
 """
 波数空間のスピン1ボゾン系向けNQSを構築する関数
-- n_heads: 出力の複素 Log-Sum-Exp チャネル数（既定 1 で従来と完全一致。4 以上で符号反転ノードを滑らかに表現可能）
+- hidden_dim : 隠れ層の幅
+- n_heads    : 出力の複素 Log-Sum-Exp チャネル数（既定 1。4〜8 で符号反転ノードを滑らかに表現）
+- arch       : "legacy"（従来の1段SkipConnection、旧チェックポイント互換）
+               または "resnet"（Pre-Norm 2層残差ブロック × n_blocks 段）
+- n_blocks   : arch == "resnet" 時の残差ブロック数（1 以上）
+- activation : "tanh" または "silu"（arch == "resnet" で有効）
+- use_norm   : true で各残差ブロック入口と出力前に RMSNorm を挿入（arch == "resnet" で有効）
 """
-function build_momentum_nqs(k_max::Int; hidden_dim::Int=32, n_heads::Int=1)
+function build_momentum_nqs(k_max::Int;
+                            hidden_dim::Int = 32,
+                            n_heads::Int = 1,
+                            arch::AbstractString = "legacy",
+                            n_blocks::Int = 1,
+                            activation::AbstractString = "tanh",
+                            use_norm::Bool = false)
     n_heads >= 1 || error("n_heads は 1 以上を指定してください（指定値: $n_heads）")
+    n_blocks >= 1 || error("n_blocks は 1 以上を指定してください（指定値: $n_blocks）")
     n_modes = 2 * k_max + 1
     input_features = n_modes * 3 # (波数モード数) × (スピン3成分)
-    
-    # Lux.Chain でネットワークを定義
-    model = Chain(
-        # 1. テンソルの平坦化
-        # 入力 [n_modes, 3, n_walkers] を [input_features, n_walkers] に変換
-        FlattenLayer(), 
 
-        # 2. 全結合層
-        Dense(input_features => hidden_dim, tanh_fast), 
-        ## Dense(hidden_dim => hidden_dim, tanh_fast),
-        SkipConnection(Dense(hidden_dim => hidden_dim, tanh_fast), +), 
+    arch_norm = lowercase(strip(arch))
+    if arch_norm == "legacy"
+        # 既存チェックポイントと完全互換の 4 層 Chain
+        return Chain(
+            FlattenLayer(),
+            Dense(input_features => hidden_dim, tanh_fast),
+            SkipConnection(Dense(hidden_dim => hidden_dim, tanh_fast), +),
+            Dense(hidden_dim => 2 * n_heads)
+        )
+    elseif arch_norm == "resnet"
+        act_fn = resolve_activation(activation)
+        layers = Pair{Symbol, Any}[
+            :flatten => FlattenLayer(),
+            :in_proj => Dense(input_features => hidden_dim),
+        ]
+        for b in 1:n_blocks
+            blk_sym = Symbol("block_", b)
+            if use_norm
+                blk = SkipConnection(
+                    Chain(;
+                        norm = RMSNormLayer(hidden_dim),
+                        fc1  = Dense(hidden_dim => hidden_dim, act_fn),
+                        fc2  = Dense(hidden_dim => hidden_dim),
+                    ),
+                    +
+                )
+            else
+                blk = SkipConnection(
+                    Chain(;
+                        fc1 = Dense(hidden_dim => hidden_dim, act_fn),
+                        fc2 = Dense(hidden_dim => hidden_dim),
+                    ),
+                    +
+                )
+            end
+            push!(layers, blk_sym => blk)
+        end
+        if use_norm
+            push!(layers, :out_norm => RMSNormLayer(hidden_dim))
+        end
+        push!(layers, :out_proj => Dense(hidden_dim => 2 * n_heads))
+        return Chain(NamedTuple(layers))
+    else
+        error("未対応の arch です: $arch（\"legacy\" または \"resnet\" を指定してください）")
+    end
+end
 
-        # 3. 出力層
-        # 各ヘッド c=1..n_heads について (u_c, v_c) を出力し、log(Σ_c exp(u_c + i v_c)) を構成
-        Dense(hidden_dim => 2 * n_heads) 
-    )
-
-    return model
+function _init_multihead_bias!(b)
+    length(b) > 2 || return
+    C = length(b) ÷ 2
+    b[1] = 0.0f0;  b[2] = 0.0f0
+    b[3] = -2.0f0; b[4] = Float32(π)
+    for c in 3:C
+        b[2c - 1] = -2.0f0
+        if C == 4
+            b[2c] = c == 3 ? Float32(π / 2) : Float32(-π / 2)
+        else
+            b[2c] = Float32(2π * (c - 2) / (C - 1))
+        end
+    end
 end
 
 """
 モデルの初期化と、GPU(CUDA)への転送準備を行うヘルパー関数。
-n_heads > 1 の場合は、初期状態でヘッド 1（位相 0）を優勢にし、
-ヘッド 2（位相 π = 逆符号）以降をやや小さい振幅 (-2.0) に配置して
-初期相殺を防ぎつつ符号反転ノードを即座に学習できるようにする。
+- n_heads > 1 の場合は、初期状態でヘッド 1（位相 0）を優勢にし、
+  ヘッド 2（位相 π = 逆符号）以降をやや小さい振幅 (-2.0) に配置して
+  初期相殺を防ぎつつ符号反転ノードを即座に学習できるようにする。
+- arch == "resnet" の場合は、各残差ブロック出口 (fc2) の重みを 0.2/√n_blocks 倍、
+  バイアスを 0 に初期化して、多段化時の初期出力膨張を防ぐ。
 """
 function initialize_model(model, rng::AbstractRNG)
     # Luxでは、パラメータ(ps)と状態(st)を明示的に初期化します
     ps, st = Lux.setup(rng, model)
-    if haskey(ps, :layer_4) && haskey(ps.layer_4, :bias) && length(ps.layer_4.bias) > 2
-        b = ps.layer_4.bias
-        C = length(b) ÷ 2
-        b[1] = 0.0f0;  b[2] = 0.0f0
-        b[3] = -2.0f0; b[4] = Float32(π)
-        for c in 3:C
-            b[2c - 1] = -2.0f0
-            if C == 4
-                b[2c] = c == 3 ? Float32(π / 2) : Float32(-π / 2)
-            else
-                b[2c] = Float32(2π * (c - 2) / (C - 1))
+    if haskey(ps, :layer_4) && haskey(ps.layer_4, :bias)
+        _init_multihead_bias!(ps.layer_4.bias)
+    elseif haskey(ps, :out_proj)
+        # 残差ブロック数を数えて fc2 を小初期化
+        n_blocks = count(k -> startswith(String(k), "block_"), keys(ps))
+        res_scale = 0.2f0 / sqrt(Float32(max(n_blocks, 1)))
+        for k in keys(ps)
+            if startswith(String(k), "block_")
+                blk_ps = getproperty(ps, k)
+                blk_ps.fc2.weight .*= res_scale
+                blk_ps.fc2.bias   .= 0.0f0
             end
+        end
+        if haskey(ps.out_proj, :bias)
+            _init_multihead_bias!(ps.out_proj.bias)
         end
     end
     return ps, st
@@ -126,21 +223,39 @@ function expand_params(ps_old::ComponentVector, k_max_old::Int, k_max_new::Int,
     ps_new, st_new = Lux.setup(rng, model_new)
     ps_new = ComponentVector{Float32}(ps_new)
 
-    # --- layer_2: Dense(3*n → hidden) ---
-    W_old = ps_old.layer_2.weight
-    ps_new.layer_2.weight .= 0.0f0
-    for s in 1:3, m in 1:n_old 
-        col_old = (s - 1) * n_old + m
-        col_new = (s - 1) * n_new + m + offset
-        ps_new.layer_2.weight[:, col_new] .= W_old[:, col_old]
+    if haskey(ps_old, :layer_2)
+        # --- legacy: layer_2 (入力→hidden), layer_3, layer_4 ---
+        W_old = ps_old.layer_2.weight
+        ps_new.layer_2.weight .= 0.0f0
+        for s in 1:3, m in 1:n_old 
+            col_old = (s - 1) * n_old + m
+            col_new = (s - 1) * n_new + m + offset
+            ps_new.layer_2.weight[:, col_new] .= W_old[:, col_old]
+        end
+        ps_new.layer_2.bias .= ps_old.layer_2.bias
+        ps_new.layer_3.weight .= ps_old.layer_3.weight
+        ps_new.layer_3.bias   .= ps_old.layer_3.bias
+        ps_new.layer_4.weight .= ps_old.layer_4.weight
+        ps_new.layer_4.bias   .= ps_old.layer_4.bias
+    elseif haskey(ps_old, :in_proj)
+        # --- resnet: in_proj の列をオフセットコピー、残差ブロック・出力層はそのままコピー ---
+        W_old = ps_old.in_proj.weight
+        ps_new.in_proj.weight .= 0.0f0
+        for s in 1:3, m in 1:n_old
+            col_old = (s - 1) * n_old + m
+            col_new = (s - 1) * n_new + m + offset
+            ps_new.in_proj.weight[:, col_new] .= W_old[:, col_old]
+        end
+        ps_new.in_proj.bias .= ps_old.in_proj.bias
+        for k in keys(ps_old)
+            k == :in_proj && continue
+            if haskey(ps_new, k)
+                getproperty(ps_new, k) .= getproperty(ps_old, k)
+            end
+        end
+    else
+        error("expand_params: 未対応のパラメータ構造です: $(keys(ps_old))")
     end
-    ps_new.layer_2.bias .= ps_old.layer_2.bias
-
-    # --- layer_3: Dense(hidden → 2) はそのまま ---
-    ps_new.layer_3.weight .= ps_old.layer_3.weight
-    ps_new.layer_3.bias   .= ps_old.layer_3.bias
-    ps_new.layer_4.weight .= ps_old.layer_4.weight
-    ps_new.layer_4.bias   .= ps_old.layer_4.bias
 
     return ps_new, st_new
 end
