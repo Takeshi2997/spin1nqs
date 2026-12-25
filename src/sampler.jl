@@ -6,7 +6,21 @@ using Lux
 using ..Hilbert
 using ..Model
 
-export MCMCSampler, sample_step!, sample_step_uniform!
+export MCMCSampler, sample_step!, sample_step_uniform!, scheduled_beta
+
+"""
+エポックに応じた重点サンプリング温度パラメータ β(epoch) を返す。
+- beta_end < 0（未指定）のときは常に beta_start を返す（従来互換）。
+- 0 <= beta_end のときは epoch = 1 で beta_start、epoch = n_epochs で beta_end へ線形減衰する。
+"""
+function scheduled_beta(epoch::Integer, n_epochs::Integer, beta_start::Real, beta_end::Real = -1.0f0)
+    b0 = Float32(beta_start)
+    b1 = Float32(beta_end)
+    b1 < 0.0f0 && return b0
+    n_epochs <= 1 && return b1
+    frac = clamp(Float32(epoch - 1) / Float32(n_epochs - 1), 0.0f0, 1.0f0)
+    return b0 + (b1 - b0) * frac
+end
 
 """
 MCMCの作業用メモリを管理する構造体

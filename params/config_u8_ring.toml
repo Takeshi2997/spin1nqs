@@ -28,9 +28,11 @@ epsilon = 0.1
 epsilon2 = 0.1
 decay = 0.997
 lambda_min = 0.01
+spring_mu = 0.0
 clipping_threshold = 10.0
 e_clip_mad = 0.0
 beta = 0.7
+beta_end = -1.0
 q = 0.0
 
 [estimate]
@@ -49,6 +51,7 @@ activation = "tanh"
 use_norm = false
 feature_mode = "log"
 split_head = false
+gated = false
 jastrow_linear = false
 marshall_sign = true
 

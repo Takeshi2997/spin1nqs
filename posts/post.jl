@@ -98,9 +98,14 @@ function main()
     n_interval = estimate_config["n_interval"]
     n_total = n_walkers * n_steps
 
-    # 学習時設定の読み込み
+    # 学習時設定の読み込み（estimate.beta 指定がなければチェックポイント時点の β(epoch) を継承）
     train_config = config["training"]
-    beta = Float32(train_config["beta"])
+    beta_start = Float32(train_config["beta"])
+    beta_end = Float32(get(train_config, "beta_end", -1.0))
+    n_epochs_cfg = Int(get(train_config, "n_epochs", epoch))
+    beta = haskey(estimate_config, "beta") ?
+           Float32(estimate_config["beta"]) :
+           scheduled_beta(epoch, n_epochs_cfg, beta_start, beta_end)
     q = Float32(get(train_config, "q", 0.0))
 
     # モデル設定の読み込み
@@ -113,6 +118,7 @@ function main()
     use_norm = Bool(get(model_config, "use_norm", false))
     feature_mode = String(get(model_config, "feature_mode", "log"))
     split_head = Bool(get(model_config, "split_head", false))
+    gated = Bool(get(model_config, "gated", false))
     marshall_sign = Bool(get(model_config, "marshall_sign", false))
 
     # ハミルトニアン係数（renorm=true のときは裸の結合 c0b, c1b を渡す）
@@ -140,7 +146,7 @@ function main()
     nqs_model = build_momentum_nqs(k_max;
         hidden_dim = hidden_dim, n_heads = n_heads,
         arch = arch, n_blocks = n_blocks, activation = activation, use_norm = use_norm,
-        feature_mode = feature_mode, n_scale = n_particles, split_head = split_head)
+        feature_mode = feature_mode, n_scale = n_particles, split_head = split_head, gated = gated)
     cp(srcdir * filename, dirname * filename, force=true)
     cp(srcdir * "/config.toml", dirname * "/config.toml", force=true)
     cp(srcdir * "/data.txt", dirname * "/data.txt", force=true)

@@ -111,6 +111,9 @@ function parse_commandline()
         "--split_head"
             help = "最終出力の振幅・位相ブランチ分離 (true / false)"
             arg_type = String
+        "--gated"
+            help = "SwiGLU 型乗算ゲート残差ブロックの有効化 (true / false)"
+            arg_type = String
         "--jastrow_linear"
             help = "Jastrow への 1 体線形項 b^T x の追加 (true / false)"
             arg_type = String
@@ -125,6 +128,12 @@ function parse_commandline()
             arg_type = Int
         "--n_steps"
             help = "1エポックあたりの収集ステップ数 n_steps（既定: config.toml）"
+            arg_type = Int
+        "--n_interval"
+            help = "サンプル収集間の MCMC ステップ数 n_interval（大 N では 12〜16 推奨）"
+            arg_type = Int
+        "--n_thermal"
+            help = "初期熱平衡化の MCMC ステップ数 n_thermal"
             arg_type = Int
         "--lr"
             help = "初期学習率 learning_rate"
@@ -144,8 +153,14 @@ function parse_commandline()
         "--lambda_min"
             help = "正則化の下限 lambda_min"
             arg_type = Float32
+        "--spring_mu"
+            help = "SPRING の慣性係数 μ（0 で通常の MinSR、推奨: 0.8〜0.9）"
+            arg_type = Float32
         "--beta"
-            help = "重点重みパラメータ"
+            help = "重点重みパラメータ（初期値）"
+            arg_type = Float32
+        "--beta_end"
+            help = "学習終了時の重点重みパラメータ（0 以上で線形減衰、負値で beta 固定）"
             arg_type = Float32
         "--init"
             help = "NN 初期化ファイル名 (.jld2)"
@@ -277,6 +292,12 @@ function main()
     if args["n_steps"] !== nothing
         train_config["n_steps"] = args["n_steps"]
     end
+    if args["n_interval"] !== nothing
+        train_config["n_interval"] = args["n_interval"]
+    end
+    if args["n_thermal"] !== nothing
+        train_config["n_thermal"] = args["n_thermal"]
+    end
     if args["lr"] !== nothing
         train_config["learning_rate"] = Float64(args["lr"])
     end
@@ -298,8 +319,14 @@ function main()
     if args["lambda_min"] !== nothing
         train_config["lambda_min"] = Float64(args["lambda_min"])
     end
+    if args["spring_mu"] !== nothing
+        train_config["spring_mu"] = Float64(args["spring_mu"])
+    end
     if args["beta"] !== nothing
         train_config["beta"] = Float64(args["beta"])
+    end
+    if args["beta_end"] !== nothing
+        train_config["beta_end"] = Float64(args["beta_end"])
     end
     chunk = train_config["chunk"]
     n_walkers = train_config["n_walkers"]
@@ -314,9 +341,12 @@ function main()
     epsilon2 = Float32(train_config["epsilon2"])
     decay = Float32(train_config["decay"])
     lambda_min = Float32(train_config["lambda_min"])
+    spring_mu = Float32(get(train_config, "spring_mu", 0.0))
+    0.0f0 <= spring_mu < 1.0f0 || error("--spring_mu は 0 以上 1 未満を指定してください（指定値: $spring_mu）")
     clipping_threshold = Float32(train_config["clipping_threshold"])
     e_clip_mad = Float32(get(train_config, "e_clip_mad", 0.0))
     beta = Float32(train_config["beta"])
+    beta_end = Float32(get(train_config, "beta_end", -1.0))
     q = Float32(get(train_config, "q", 0.0))
     n_total = n_walkers * n_steps
 
@@ -370,6 +400,16 @@ function main()
             error("--split_head は true または false を指定してください（指定値: $(args["split_head"])）")
         end
     end
+    if args["gated"] !== nothing
+        s_gt = lowercase(strip(args["gated"]))
+        if s_gt in ("true", "1", "yes")
+            model_config["gated"] = true
+        elseif s_gt in ("false", "0", "no")
+            model_config["gated"] = false
+        else
+            error("--gated は true または false を指定してください（指定値: $(args["gated"])）")
+        end
+    end
     if args["jastrow_linear"] !== nothing
         s_jl = lowercase(strip(args["jastrow_linear"]))
         if s_jl in ("true", "1", "yes")
@@ -384,7 +424,8 @@ function main()
     if args["arch"] === nothing &&
        (args["n_blocks"] !== nothing || args["activation"] !== nothing || args["use_norm"] !== nothing ||
         lowercase(strip(String(get(model_config, "feature_mode", "log")))) != "log" ||
-        Bool(get(model_config, "split_head", false))) &&
+        Bool(get(model_config, "split_head", false)) ||
+        Bool(get(model_config, "gated", false))) &&
        lowercase(strip(String(get(model_config, "arch", "legacy")))) == "legacy"
         model_config["arch"] = "resnet"
     end
@@ -396,6 +437,7 @@ function main()
     use_norm = Bool(get(model_config, "use_norm", false))
     feature_mode = String(get(model_config, "feature_mode", "log"))
     split_head = Bool(get(model_config, "split_head", false))
+    gated = Bool(get(model_config, "gated", false))
     jastrow_linear = Bool(get(model_config, "jastrow_linear", false))
     marshall_sign = Bool(get(model_config, "marshall_sign", false))
 
@@ -435,7 +477,7 @@ function main()
     nqs_model = build_momentum_nqs(k_max;
         hidden_dim = hidden_dim, n_heads = n_heads,
         arch = arch, n_blocks = n_blocks, activation = activation, use_norm = use_norm,
-        feature_mode = feature_mode, n_scale = n_particles, split_head = split_head)
+        feature_mode = feature_mode, n_scale = n_particles, split_head = split_head, gated = gated)
     ji = to_gpu(JastrowIndex(3 * (2 * k_max + 1)))
     J = CUDA.zeros(Float32, jastrow_length(ji, jastrow_linear))
     initfilename = args["init"]
@@ -472,7 +514,9 @@ function main()
     elseif length(J) == npair(ji) + ji.n && !jastrow_linear
         jastrow_linear = true
     end
-    println("モデル構成: arch=$(arch), hidden_dim=$(hidden_dim), n_blocks=$(n_blocks), act=$(activation), use_norm=$(use_norm), feat=$(feature_mode), split_head=$(split_head), jlin=$(jastrow_linear), n_heads=$(n_heads), marshall=$(marshall_sign), params=$(nqs_length)+$(length(J))")
+    beta_desc = beta_end >= 0.0f0 ? "$(beta)->$(beta_end)" : "$(beta)"
+    println("モデル構成: arch=$(arch), hidden_dim=$(hidden_dim), n_blocks=$(n_blocks), act=$(activation), use_norm=$(use_norm), gated=$(gated), feat=$(feature_mode), split_head=$(split_head), jlin=$(jastrow_linear), n_heads=$(n_heads), marshall=$(marshall_sign), params=$(nqs_length)+$(length(J))")
+    println("学習設定  : n_walkers=$(n_walkers), n_steps=$(n_steps), n_interval=$(n_interval), n_thermal=$(n_thermal), spring_mu=$(spring_mu), beta=$(beta_desc)")
     U, b_j = build_U_and_b(J, ji)
 
     n_length = nqs_length + length(J)
@@ -495,9 +539,10 @@ function main()
     O_lst = CUDA.zeros(ComplexF32, n_total, n_length)
  
     # === 3. マルコフ連鎖の熱平衡化（Thermalization） ===
-    println("マルコフ連鎖を熱平衡化中 ($(n_thermal) ステップ)...")
+    beta_init = scheduled_beta(e_start, n_epochs, beta, beta_end)
+    println("マルコフ連鎖を熱平衡化中 ($(n_thermal) ステップ, beta=$(beta_init))...")
     for step in 1:n_thermal
-        sample_step!(sampler, basis, nqs_model, k_max, n_particles, ps, st, beta)
+        sample_step!(sampler, basis, nqs_model, k_max, n_particles, ps, st, beta_init)
     end
     println("熱平衡化が完了しました。")
 
@@ -505,14 +550,16 @@ function main()
     # === 4. メイン学習ループ ===
     n_clipping = 0
     gnorm_max = 0f0
+    prev_delta_p = nothing
     for epoch in e_start:n_epochs
+        beta_cur = scheduled_beta(epoch, n_epochs, beta, beta_end)
         ## println("########## Epoch Start! ##########")
         ## prof = CUDA.@profile begin
         # A. サンプリングとデータ収集
         for step in 1:n_steps
             for _ in 1:n_interval
                 # マルコフ連鎖を1ステップ進める
-                sample_step!(sampler, basis, nqs_model, k_max, n_particles, ps, st, beta)
+                sample_step!(sampler, basis, nqs_model, k_max, n_particles, ps, st, beta_cur)
             end
 
             all_states[:, :, (step-1)*n_walkers+1 : step*n_walkers] .= basis.states
@@ -533,7 +580,7 @@ function main()
             inputs_c = all_states[:, :, c]
             outputs_c = eval_complex_network(nqs_model, inputs_c, ps, st)
             all_outputs[c] .= outputs_c
-            logw = beta .* real.(outputs_c) # Reweighting
+            logw = beta_cur .* real.(outputs_c) # Reweighting
             logw_lst[c] = logw
         end
         logw_lst .-= maximum(logw_lst)
@@ -597,8 +644,8 @@ function main()
             # l≠0 モードの総占有 = N - (l=0 の占有)。states[k_max+1, :, :] が l=0 の全スピン
             n_off = n_particles - sum(np0_sum) / w_sum
 
-            @printf("[%s] Epoch %4d | <E> = %10.5f, Var = %6.5f, <S2> = %10.5f, <n1> = %6.3f, <n2> = %6.3f, <n3> = %6.3f, n_off = %6.3f, lr = %.4f, n_clip = %4d, gnorm_max = %7.2f\n", Dates.format(now(), "yyyy-mm-dd HH:MM:SS"), 
-            epoch, E_real, E_var, S2_real, n1_mean, n2_mean, n3_mean, n_off, lr_cur, n_clipping, gnorm_max)
+            @printf("[%s] Epoch %4d | <E> = %10.5f, Var = %6.5f, <S2> = %10.5f, <n1> = %6.3f, <n2> = %6.3f, <n3> = %6.3f, n_off = %6.3f, n_eff = %5.3f, lr = %.4f, n_clip = %4d, gnorm_max = %7.2f\n", Dates.format(now(), "yyyy-mm-dd HH:MM:SS"), 
+            epoch, E_real, E_var, S2_real, n1_mean, n2_mean, n3_mean, n_off, w2, lr_cur, n_clipping, gnorm_max)
             open(filename, "a") do io
                 @printf(io, "%4d, %.3f, %10.8f, %10.8f, %10.8f, %10.8f, %10.8f, %6.5f, %6.5f, %6.5f, %6.8f, %6.8f, %4d,\n", 
                 epoch, time(), E_real, E_imag, E_var, S2_real, S2_imag, n1_mean, n2_mean, n3_mean, n_off, w2, n_clipping)
@@ -614,7 +661,7 @@ function main()
         # D. パラメータ更新のための勾配計算と更新
         ## delta_p = compute_SR_update(nqs_model, ps, st, inputs, E_loc, epoch, epsilon, epsilon2)
 
-        ## minSR
+        ## minSR / SPRING
         w_lst = w_lst ./ sum(w_lst)
         O_mean = vec(sum(w_lst .* O_lst; dims=1))
         sw = sqrt.(w_lst)
@@ -624,7 +671,8 @@ function main()
         E = sw .* (E_for_sr .- ComplexF32(E_sr_mean))
         O_r = vcat(real.(O), imag.(O))
         E_r = vcat(real.(E), imag.(E))
-        delta_p = minSR_update(O_r, E_r, epoch, epsilon, decay, lambda_min)
+        delta_p = minSR_update(O_r, E_r, epoch, epsilon, decay, lambda_min;
+                               prev_delta = prev_delta_p, spring_mu = spring_mu)
         ## report("SR")
 
         gnorm = sqrt(sum(abs2, delta_p))
@@ -636,6 +684,13 @@ function main()
         if gnorm > clipping_threshold
             delta_p .*= clipping_threshold / gnorm
             n_clipping += 1
+        end
+        if spring_mu > 0.0f0
+            if prev_delta_p === nothing
+                prev_delta_p = copy(delta_p)
+            else
+                copyto!(prev_delta_p, delta_p)
+            end
         end
         delta_p_nqs = delta_p[1:nqs_length]
         delta_p_J = delta_p[nqs_length+1:end]

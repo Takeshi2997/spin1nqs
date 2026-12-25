@@ -13,7 +13,7 @@ using Combinatorics
 export build_momentum_nqs, save_nqs_model, load_nqs_model, initialize_model, 
 eval_complex_network, eval_complex_network_real, eval_complex_network_imag, expand_params, expand_jastrow, 
 JastrowIndex, to_gpu, npair, jastrow_length, build_U, build_U_and_b, jastrow_O, jastrow_logpsi, NqsParametersWithJastrow, 
-save_jastrow, load_jastrow, RMSNormLayer, MomentumFeatureLayer, DualBranchHead, resolve_activation, resolve_feature_mode, encode_nqs_features
+save_jastrow, load_jastrow, RMSNormLayer, MomentumFeatureLayer, DualBranchHead, GatedMLPBlock, resolve_activation, resolve_feature_mode, encode_nqs_features
 
 const RMSNORM_EPS = 1.0f-6
 
@@ -171,6 +171,84 @@ function (l::DualBranchHead)(h::AbstractMatrix, ps, st)
     return reshape(uv, 2 * C, nb), (amp = st_amp, phase = st_phase)
 end
 
+"""
+SwiGLU / GEGLU 型の乗算ゲート付き残差ブランチ層（SkipConnection 内で使用）。
+入力 h [d, nb] → (任意: RMSNorm) → fc_uv: Dense(d => 2*d_ff) → [z_g; z_v]
+→ m = act(z_g) ⊙ z_v → fc2: Dense(d_ff => d)。
+単一 GEMM (fc_uv) でゲートと値を同時計算するため GPU 上で高速かつ粒子占有数の高次積を表現できる。
+"""
+struct GatedMLPBlock{N, F1, F2, A} <: Lux.AbstractLuxLayer
+    norm::N
+    fc_uv::F1
+    fc2::F2
+    act_fn::A
+    d_ff::Int
+end
+
+function build_gated_mlp_block(hidden_dim::Int, act_fn, use_norm::Bool; d_ff::Int = hidden_dim)
+    norm_layer = use_norm ? RMSNormLayer(hidden_dim) : nothing
+    fc_uv = Dense(hidden_dim => 2 * d_ff)
+    fc2   = Dense(d_ff => hidden_dim)
+    return GatedMLPBlock(norm_layer, fc_uv, fc2, act_fn, d_ff)
+end
+
+function Lux.initialparameters(rng::AbstractRNG, l::GatedMLPBlock)
+    if l.norm === nothing
+        return (
+            fc_uv = Lux.initialparameters(rng, l.fc_uv),
+            fc2   = Lux.initialparameters(rng, l.fc2),
+        )
+    else
+        return (
+            norm  = Lux.initialparameters(rng, l.norm),
+            fc_uv = Lux.initialparameters(rng, l.fc_uv),
+            fc2   = Lux.initialparameters(rng, l.fc2),
+        )
+    end
+end
+
+function Lux.initialstates(rng::AbstractRNG, l::GatedMLPBlock)
+    if l.norm === nothing
+        return (
+            fc_uv = Lux.initialstates(rng, l.fc_uv),
+            fc2   = Lux.initialstates(rng, l.fc2),
+        )
+    else
+        return (
+            norm  = Lux.initialstates(rng, l.norm),
+            fc_uv = Lux.initialstates(rng, l.fc_uv),
+            fc2   = Lux.initialstates(rng, l.fc2),
+        )
+    end
+end
+
+function Lux.parameterlength(l::GatedMLPBlock)
+    n_norm = l.norm === nothing ? 0 : Lux.parameterlength(l.norm)
+    return n_norm + Lux.parameterlength(l.fc_uv) + Lux.parameterlength(l.fc2)
+end
+
+function Lux.statelength(l::GatedMLPBlock)
+    n_norm = l.norm === nothing ? 0 : Lux.statelength(l.norm)
+    return n_norm + Lux.statelength(l.fc_uv) + Lux.statelength(l.fc2)
+end
+
+function (l::GatedMLPBlock)(h::AbstractMatrix, ps, st)
+    if l.norm === nothing
+        u = h
+        st_norm = NamedTuple()
+    else
+        u, st_norm = l.norm(h, ps.norm, st.norm)
+    end
+    z, st_uv = l.fc_uv(u, ps.fc_uv, st.fc_uv)
+    d = l.d_ff
+    zg = z[1:d, :]
+    zv = z[(d + 1):(2 * d), :]
+    m = l.act_fn.(zg) .* zv
+    y, st_fc2 = l.fc2(m, ps.fc2, st.fc2)
+    st_out = l.norm === nothing ? (fc_uv = st_uv, fc2 = st_fc2) : (norm = st_norm, fc_uv = st_uv, fc2 = st_fc2)
+    return y, st_out
+end
+
 struct NqsParametersWithJastrow
     nqs_params::ComponentVector{Float32}              # NQSのパラメータ
     U::AbstractMatrix{Float32}                        # ジャストロー2体パラメータ [n, n]
@@ -195,6 +273,7 @@ NqsParametersWithJastrow(nqs_params, U, N, marshall_sign::Bool) =
 - feature_mode : "log"（既定・3 ch/モード）または "phys"（物理特徴 8 ch/モード、resnet 用）
 - n_scale      : feature_mode == "phys" 時の線形スケーリング基準（通常は粒子数 N）
 - split_head   : true で最終出力を振幅ブランチ (amp) と位相ブランチ (phase) の 2 系統に分離（resnet 用）
+- gated        : true で各残差ブロックを SwiGLU / GEGLU 型乗算ゲートブロックに置換（resnet 用）
 """
 function build_momentum_nqs(k_max::Int;
                             hidden_dim::Int = 32,
@@ -205,7 +284,8 @@ function build_momentum_nqs(k_max::Int;
                             use_norm::Bool = false,
                             feature_mode::AbstractString = "log",
                             n_scale::Real = 1.0f0,
-                            split_head::Bool = false)
+                            split_head::Bool = false,
+                            gated::Bool = false)
     n_heads >= 1 || error("n_heads は 1 以上を指定してください（指定値: $n_heads）")
     n_blocks >= 1 || error("n_blocks は 1 以上を指定してください（指定値: $n_blocks）")
     n_modes = 2 * k_max + 1
@@ -215,6 +295,7 @@ function build_momentum_nqs(k_max::Int;
     if arch_norm == "legacy"
         feat_sym === :log || error("feature_mode = \"$feature_mode\" は arch = \"resnet\" で指定してください")
         !split_head || error("split_head = true は arch = \"resnet\" で指定してください")
+        !gated || error("gated = true は arch = \"resnet\" で指定してください")
         input_features = n_modes * 3
         # 既存チェックポイントと完全互換の 4 層 Chain
         return Chain(
@@ -233,7 +314,9 @@ function build_momentum_nqs(k_max::Int;
         ]
         for b in 1:n_blocks
             blk_sym = Symbol("block_", b)
-            if use_norm
+            if gated
+                blk = SkipConnection(build_gated_mlp_block(hidden_dim, act_fn, use_norm), +)
+            elseif use_norm
                 blk = SkipConnection(
                     Chain(;
                         norm = RMSNormLayer(hidden_dim),

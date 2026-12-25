@@ -114,9 +114,12 @@ function main()
     epsilon2 = Float32(train_config["epsilon2"])
     decay = Float32(train_config["decay"])
     lambda_min = Float32(train_config["lambda_min"])
+    spring_mu = Float32(get(train_config, "spring_mu", 0.0))
+    0.0f0 <= spring_mu < 1.0f0 || error("spring_mu は 0 以上 1 未満を指定してください（指定値: $spring_mu）")
     clipping_threshold = Float32(train_config["clipping_threshold"])
     e_clip_mad = Float32(get(train_config, "e_clip_mad", 0.0))
     beta = Float32(train_config["beta"])
+    beta_end = Float32(get(train_config, "beta_end", -1.0))
     q = Float32(get(train_config, "q", 0.0))
     n_total = n_walkers * n_steps
 
@@ -130,6 +133,7 @@ function main()
     use_norm = Bool(get(model_config, "use_norm", false))
     feature_mode = String(get(model_config, "feature_mode", "log"))
     split_head = Bool(get(model_config, "split_head", false))
+    gated = Bool(get(model_config, "gated", false))
     jastrow_linear = Bool(get(model_config, "jastrow_linear", false))
     marshall_sign = Bool(get(model_config, "marshall_sign", false))
 
@@ -163,7 +167,7 @@ function main()
     nqs_model = build_momentum_nqs(k_max;
         hidden_dim = hidden_dim, n_heads = n_heads,
         arch = arch, n_blocks = n_blocks, activation = activation, use_norm = use_norm,
-        feature_mode = feature_mode, n_scale = n_particles, split_head = split_head)
+        feature_mode = feature_mode, n_scale = n_particles, split_head = split_head, gated = gated)
     ps_cpu, st_cpu = initialize_model(nqs_model, rng)
     e_start = 1
     ## ps_cpu, st_cpu = load_nqs_model("./data/n_scan_20261030/nqs_model_20354_epoch29000.jld2")
@@ -171,7 +175,7 @@ function main()
     ## ps_cpu, st_cpu = expand_params(ps_old, k_max - 1, k_max, nqs_model, rng)
     ## e_start = 3001
     nqs_length = Lux.parameterlength(ps_cpu)
-    println("モデル構成: arch=$(arch), hidden_dim=$(hidden_dim), n_blocks=$(n_blocks), act=$(activation), use_norm=$(use_norm), feat=$(feature_mode), split_head=$(split_head), jlin=$(jastrow_linear), n_heads=$(n_heads), marshall=$(marshall_sign), params=$(nqs_length)")
+    println("モデル構成: arch=$(arch), hidden_dim=$(hidden_dim), n_blocks=$(n_blocks), act=$(activation), use_norm=$(use_norm), gated=$(gated), feat=$(feature_mode), split_head=$(split_head), jlin=$(jastrow_linear), n_heads=$(n_heads), marshall=$(marshall_sign), params=$(nqs_length)")
 
     # 重み(ps)と状態(st)をGPUへ転送
     nqs_params = ComponentArray(ps_cpu) |> cu
@@ -200,9 +204,10 @@ function main()
     O_lst = CUDA.zeros(ComplexF32, n_total, n_length)
  
     # === 3. マルコフ連鎖の熱平衡化（Thermalization） ===
-    println("マルコフ連鎖を熱平衡化中 ($(n_thermal) ステップ)...")
+    beta_init = scheduled_beta(e_start, n_epochs, beta, beta_end)
+    println("マルコフ連鎖を熱平衡化中 ($(n_thermal) ステップ, beta=$(beta_init))...")
     for step in 1:n_thermal
-        sample_step!(sampler, basis, nqs_model, k_max, n_particles, ps, st, beta)
+        sample_step!(sampler, basis, nqs_model, k_max, n_particles, ps, st, beta_init)
     end
     println("熱平衡化が完了しました。")
 
@@ -210,14 +215,16 @@ function main()
     # === 4. メイン学習ループ ===
     n_clipping = 0
     gnorm_max = 0f0
+    prev_delta_p = nothing
     for epoch in e_start:n_epochs
+        beta_cur = scheduled_beta(epoch, n_epochs, beta, beta_end)
         ## println("########## Epoch Start! ##########")
         ## prof = CUDA.@profile begin
         # A. サンプリングとデータ収集
         for step in 1:n_steps
             for _ in 1:n_interval
                 # マルコフ連鎖を1ステップ進める
-                sample_step!(sampler, basis, nqs_model, k_max, n_particles, ps, st, beta)
+                sample_step!(sampler, basis, nqs_model, k_max, n_particles, ps, st, beta_cur)
             end
 
             all_states[:, :, (step-1)*n_walkers+1 : step*n_walkers] .= basis.states
@@ -238,7 +245,7 @@ function main()
             inputs_c = all_states[:, :, c]
             outputs_c = eval_complex_network(nqs_model, inputs_c, ps, st)
             all_outputs[c] .= outputs_c
-            logw = beta .* real.(outputs_c) ## Reweighting
+            logw = beta_cur .* real.(outputs_c) ## Reweighting
             logw_lst[c] = logw
         end
         logw_lst .-= maximum(logw_lst)
@@ -319,7 +326,7 @@ function main()
         # D. パラメータ更新のための勾配計算と更新
         ## delta_p = compute_SR_update(nqs_model, ps, st, inputs, E_loc, epoch, epsilon, epsilon2)
 
-        ## minSR
+        ## minSR / SPRING
         w_lst = w_lst ./ sum(w_lst)
         O_mean = vec(sum(w_lst .* O_lst; dims=1))
         sw = sqrt.(w_lst)
@@ -329,7 +336,8 @@ function main()
         E = sw .* (E_for_sr .- ComplexF32(E_sr_mean))
         O_r = vcat(real.(O), imag.(O))
         E_r = vcat(real.(E), imag.(E))
-        delta_p = minSR_update(O_r, E_r, epoch, epsilon, decay, lambda_min)
+        delta_p = minSR_update(O_r, E_r, epoch, epsilon, decay, lambda_min;
+                               prev_delta = prev_delta_p, spring_mu = spring_mu)
         ## report("SR")
 
         gnorm = sqrt(sum(abs2, delta_p))
@@ -341,6 +349,13 @@ function main()
         if gnorm > clipping_threshold
             delta_p .*= clipping_threshold / gnorm
             n_clipping += 1
+        end
+        if spring_mu > 0.0f0
+            if prev_delta_p === nothing
+                prev_delta_p = copy(delta_p)
+            else
+                copyto!(prev_delta_p, delta_p)
+            end
         end
         delta_p_nqs = delta_p[1:nqs_length]
         delta_p_J = delta_p[nqs_length+1:end]

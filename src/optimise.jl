@@ -198,13 +198,30 @@ function clip_local_energy(E_lst::AbstractVector{ComplexF32}, mad_factor::Real)
 end
 
 """
-MinSR 更新方向 δθ (θ ← θ - η δθ)
+MinSR / SPRING 更新方向 δθ (θ ← θ - η δθ)
+- spring_mu == 0（既定）または prev_delta === nothing のときは通常の MinSR:
+    δθ = O' (O O' + λ I)^{-1} E
+- spring_mu > 0 かつ prev_delta が与えられたときは SPRING (Goldshlager et al., J. Comput. Phys. 2024):
+    φ  = μ δθ_prev
+    δθ = φ + O' (O O' + λ I)^{-1} (E - O φ)
+  計算コスト増は O*φ の行列ベクトル積1回のみで、過去バッチの曲率情報を慣性的に引き継ぐ。
 T = O * O' の連立方程式は Float64 で解き、小 λ での桁落ち・数値不安定を防ぐ。
 戻り値の要素型は E と同じ（実数 O_r, E_r に対して Float32）にする。
 """
-function minSR_update(O::AbstractMatrix, E::AbstractVector, epoch, epsilon, decay, lambda_min)
+function minSR_update(O::AbstractMatrix, E::AbstractVector, epoch, epsilon, decay, lambda_min;
+                      prev_delta::Union{Nothing, AbstractVector} = nothing,
+                      spring_mu::Real = 0.0f0)
+    use_spring = (prev_delta !== nothing) && (spring_mu > 0)
+    if use_spring
+        mu = eltype(E)(spring_mu)
+        phi = mu .* prev_delta
+        E_eff = E .- (O * phi)
+    else
+        E_eff = E
+    end
+
     T = Float64.(Array(O * O'))
-    R = Float64.(Array(E))
+    R = Float64.(Array(E_eff))
     lambda = Float64(max(epsilon * decay^epoch, lambda_min))
     for i in axes(T, 1)
         T[i, i] += lambda
@@ -213,7 +230,11 @@ function minSR_update(O::AbstractMatrix, E::AbstractVector, epoch, epsilon, deca
     x = issuccess(F) ? (F \ R) : (Symmetric(T) \ R)
     xd = copyto!(similar(E, eltype(E), length(x)), eltype(E).(x))
 
-    return O' * xd
+    if use_spring
+        return phi .+ (O' * xd)
+    else
+        return O' * xd
+    end
 end
 
 function SR_update(O::AbstractMatrix, E::AbstractVector, epoch, epsilon, decay, lambda_min)

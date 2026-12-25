@@ -238,13 +238,15 @@ function _compute_O_bar_resnet(inputs::AbstractMatrix{Float32}, ps,
     n_blocks = length(block_keys)
     use_norm = is_dual ? haskey(ps.dual_head.amp, :norm) : haskey(ps, :out_norm)
 
-    # ---- 前向き（各残差ブロックの中間値をキャッシュ） ----
+    # ---- 前向き（各残差ブロックの中間値をキャッシュ。通常2層型と SwiGLU ゲート型を自動判別） ----
     h = W_in * x .+ b_in                                # [d, nb]
     cache_u       = Vector{Any}(undef, n_blocks)
     cache_xhat    = Vector{Any}(undef, n_blocks)
     cache_inv_rms = Vector{Any}(undef, n_blocks)
     cache_a1      = Vector{Any}(undef, n_blocks)
     cache_da1     = Vector{Any}(undef, n_blocks)
+    cache_ag      = Vector{Any}(undef, n_blocks)
+    cache_zv      = Vector{Any}(undef, n_blocks)
 
     for (bi, bk) in enumerate(block_keys)
         blk = getproperty(ps, bk)
@@ -256,11 +258,25 @@ function _compute_O_bar_resnet(inputs::AbstractMatrix{Float32}, ps,
             u = h
         end
         cache_u[bi] = u
-        z1 = blk.fc1.weight * u .+ blk.fc1.bias
-        a1, da1 = _act_and_deriv(z1, activation)
-        cache_a1[bi]  = a1
-        cache_da1[bi] = da1
-        h = h .+ (blk.fc2.weight * a1 .+ blk.fc2.bias)
+        if haskey(blk, :fc_uv)
+            z = blk.fc_uv.weight * u .+ blk.fc_uv.bias
+            d_ff = size(blk.fc2.weight, 2)
+            zg = z[1:d_ff, :]
+            zv = z[(d_ff + 1):(2 * d_ff), :]
+            ag, dag = _act_and_deriv(zg, activation)
+            m = ag .* zv
+            cache_a1[bi]  = m
+            cache_da1[bi] = dag
+            cache_ag[bi]  = ag
+            cache_zv[bi]  = zv
+            h = h .+ (blk.fc2.weight * m .+ blk.fc2.bias)
+        else
+            z1 = blk.fc1.weight * u .+ blk.fc1.bias
+            a1, da1 = _act_and_deriv(z1, activation)
+            cache_a1[bi]  = a1
+            cache_da1[bi] = da1
+            h = h .+ (blk.fc2.weight * a1 .+ blk.fc2.bias)
+        end
     end
 
     # ---- 出力ヘッド（単一ヘッドまたは振幅・位相分離デュアルヘッド） ----
@@ -293,11 +309,21 @@ function _compute_O_bar_resnet(inputs::AbstractMatrix{Float32}, ps,
         O_b2 = g
         g_a1 = transpose(ComplexF32.(blk.fc2.weight)) * g
 
-        # act & fc1
-        g_z1 = g_a1 .* ComplexF32.(cache_da1[bi])
-        O_W1 = _outer_jacobian(g_z1, cache_u[bi])
-        O_b1 = g_z1
-        g_u  = transpose(ComplexF32.(blk.fc1.weight)) * g_z1
+        if haskey(blk, :fc_uv)
+            # SwiGLU: m = ag ⊙ zv, ag = σ(zg)
+            g_zg = g_a1 .* ComplexF32.(cache_da1[bi] .* cache_zv[bi])
+            g_zv = g_a1 .* ComplexF32.(cache_ag[bi])
+            g_z  = vcat(g_zg, g_zv)
+            O_W1 = _outer_jacobian(g_z, cache_u[bi])
+            O_b1 = g_z
+            g_u  = transpose(ComplexF32.(blk.fc_uv.weight)) * g_z
+        else
+            # 通常2層型: a1 = σ(z1)
+            g_z1 = g_a1 .* ComplexF32.(cache_da1[bi])
+            O_W1 = _outer_jacobian(g_z1, cache_u[bi])
+            O_b1 = g_z1
+            g_u  = transpose(ComplexF32.(blk.fc1.weight)) * g_z1
+        end
 
         if use_norm
             O_scale, g_branch = _rmsnorm_backward(g_u, blk.norm.scale, cache_xhat[bi], cache_inv_rms[bi])

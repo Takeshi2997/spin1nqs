@@ -138,17 +138,21 @@ end
     x_flat = reshape(x, :, nb)
 
     configs = [
-        (n_blocks = 1, activation = "tanh", use_norm = false, n_heads = 1, feature_mode = "log",  split_head = false),
-        (n_blocks = 2, activation = "tanh", use_norm = true,  n_heads = 4, feature_mode = "log",  split_head = false),
-        (n_blocks = 2, activation = "silu", use_norm = false, n_heads = 4, feature_mode = "log",  split_head = false),
-        (n_blocks = 3, activation = "silu", use_norm = true,  n_heads = 1, feature_mode = "log",  split_head = false),
-        (n_blocks = 3, activation = "silu", use_norm = true,  n_heads = 8, feature_mode = "log",  split_head = false),
-        (n_blocks = 2, activation = "tanh", use_norm = true,  n_heads = 4, feature_mode = "phys", split_head = false),
-        (n_blocks = 3, activation = "silu", use_norm = true,  n_heads = 8, feature_mode = "phys", split_head = false),
-        (n_blocks = 2, activation = "silu", use_norm = false, n_heads = 1, feature_mode = "log",  split_head = true),
-        (n_blocks = 2, activation = "tanh", use_norm = true,  n_heads = 4, feature_mode = "log",  split_head = true),
-        (n_blocks = 3, activation = "silu", use_norm = true,  n_heads = 8, feature_mode = "log",  split_head = true),
-        (n_blocks = 3, activation = "silu", use_norm = true,  n_heads = 8, feature_mode = "phys", split_head = true),
+        (n_blocks = 1, activation = "tanh", use_norm = false, n_heads = 1, feature_mode = "log",  split_head = false, gated = false),
+        (n_blocks = 2, activation = "tanh", use_norm = true,  n_heads = 4, feature_mode = "log",  split_head = false, gated = false),
+        (n_blocks = 2, activation = "silu", use_norm = false, n_heads = 4, feature_mode = "log",  split_head = false, gated = false),
+        (n_blocks = 3, activation = "silu", use_norm = true,  n_heads = 1, feature_mode = "log",  split_head = false, gated = false),
+        (n_blocks = 3, activation = "silu", use_norm = true,  n_heads = 8, feature_mode = "log",  split_head = false, gated = false),
+        (n_blocks = 2, activation = "tanh", use_norm = true,  n_heads = 4, feature_mode = "phys", split_head = false, gated = false),
+        (n_blocks = 3, activation = "silu", use_norm = true,  n_heads = 8, feature_mode = "phys", split_head = false, gated = false),
+        (n_blocks = 2, activation = "silu", use_norm = false, n_heads = 1, feature_mode = "log",  split_head = true,  gated = false),
+        (n_blocks = 2, activation = "tanh", use_norm = true,  n_heads = 4, feature_mode = "log",  split_head = true,  gated = false),
+        (n_blocks = 3, activation = "silu", use_norm = true,  n_heads = 8, feature_mode = "log",  split_head = true,  gated = false),
+        (n_blocks = 3, activation = "silu", use_norm = true,  n_heads = 8, feature_mode = "phys", split_head = true,  gated = false),
+        (n_blocks = 2, activation = "silu", use_norm = false, n_heads = 1, feature_mode = "log",  split_head = false, gated = true),
+        (n_blocks = 2, activation = "tanh", use_norm = true,  n_heads = 4, feature_mode = "log",  split_head = false, gated = true),
+        (n_blocks = 3, activation = "silu", use_norm = true,  n_heads = 8, feature_mode = "log",  split_head = false, gated = true),
+        (n_blocks = 2, activation = "silu", use_norm = true,  n_heads = 8, feature_mode = "phys", split_head = true,  gated = true),
     ]
 
     for cfg in configs
@@ -158,7 +162,7 @@ end
             arch = "resnet", n_blocks = cfg.n_blocks,
             activation = cfg.activation, use_norm = cfg.use_norm,
             feature_mode = cfg.feature_mode, n_scale = n_scale,
-            split_head = cfg.split_head)
+            split_head = cfg.split_head, gated = cfg.gated)
         ps_raw, st = initialize_model(model, rng)
         ps = ComponentVector{Float32}(ps_raw)
         ps .+= 0.05f0 .* randn(rng, Float32, length(ps))
@@ -175,14 +179,14 @@ end
         @test isapprox(O_manual, O_zygote; rtol = 1e-4, atol = 1e-4)
     end
 
-    # expand_params の resnet 対応確認（log / phys 両方で k_max=2 -> 4 のゼロ埋め配置が厳密一致）
+    # expand_params の resnet / SwiGLU 対応確認（log / phys 両方で k_max=2 -> 4 のゼロ埋め配置が厳密一致）
     x_pad = zeros(Float32, 9, 3, nb)
     x_pad[3:7, :, :] .= x
-    for fm in ("log", "phys"), sh in (false, true)
+    for fm in ("log", "phys"), (sh, gt) in ((false, false), (true, false), (false, true))
         m_old = build_momentum_nqs(2; hidden_dim = 16, n_heads = 4, arch = "resnet", n_blocks = 2,
-            activation = "silu", use_norm = true, feature_mode = fm, n_scale = 8.0f0, split_head = sh)
+            activation = "silu", use_norm = true, feature_mode = fm, n_scale = 8.0f0, split_head = sh, gated = gt)
         m_new = build_momentum_nqs(4; hidden_dim = 16, n_heads = 4, arch = "resnet", n_blocks = 2,
-            activation = "silu", use_norm = true, feature_mode = fm, n_scale = 8.0f0, split_head = sh)
+            activation = "silu", use_norm = true, feature_mode = fm, n_scale = 8.0f0, split_head = sh, gated = gt)
         ps_old_raw, st_old = initialize_model(m_old, rng)
         ps_old = ComponentVector{Float32}(ps_old_raw)
         ps_new, st_new = expand_params(ps_old, 2, 4, m_new, rng)
@@ -207,6 +211,24 @@ end
     lam = max(0.1 * 0.99^1000, 1e-6)
     dp_ref = Float32.((O64' * O64 + lam * I) \ (O64' * E64))
     @test isapprox(dp, dp_ref; rtol = 1e-4, atol = 1e-5)
+
+    # SPRING の検証: μ=0 は従来と一致、μ>0 は主問題 (O'O + λI)^{-1} (O'E + λ μ δ_prev) と厳密一致
+    prev_dp = randn(rng, Float32, n_p)
+    @test isapprox(minSR_update(O, E, 1000, 0.1f0, 0.99f0, 1f-6; prev_delta = prev_dp, spring_mu = 0.0f0),
+                   dp; rtol = 1e-6, atol = 1e-7)
+    mu = 0.85f0
+    dp_spring = minSR_update(O, E, 1000, 0.1f0, 0.99f0, 1f-6; prev_delta = prev_dp, spring_mu = mu)
+    phi64 = Float64(mu) .* Float64.(prev_dp)
+    dp_spring_ref = Float32.((O64' * O64 + lam * I) \ (O64' * E64 + lam .* phi64))
+    @test isapprox(dp_spring, dp_spring_ref; rtol = 1e-4, atol = 1e-5)
+
+    # scheduled_beta の検証（負の beta_end は定数、0 以上は線形補間）
+    @test scheduled_beta(1, 3000, 0.7f0, -1.0f0) == 0.7f0
+    @test scheduled_beta(3000, 3000, 0.7f0, -1.0f0) == 0.7f0
+    @test isapprox(scheduled_beta(1, 3001, 0.6f0, 0.1f0), 0.6f0; atol = 1e-6)
+    @test isapprox(scheduled_beta(1501, 3001, 0.6f0, 0.1f0), 0.35f0; atol = 1e-6)
+    @test isapprox(scheduled_beta(3001, 3001, 0.6f0, 0.1f0), 0.1f0; atol = 1e-6)
+    @test isapprox(scheduled_beta(3001, 3001, 0.6f0, 0.0f0), 0.0f0; atol = 1e-7)
 
     # clip_local_energy の検証（外れ値のみクリップ・無効時は不変・定数入力で NaN なし）
     E_test = ComplexF32.([-33.0, -33.1, -32.9, -33.05, -32.95, 5000.0],
@@ -328,11 +350,11 @@ if GPU_OK
         x_gpu = cu(x_cpu)
         x_flat_gpu = cu(x_flat_cpu)
 
-        for (fm, sh) in (("log", false), ("phys", false), ("log", true))
+        for (fm, sh, gt) in (("log", false, false), ("phys", false, false), ("log", true, false), ("log", false, true))
             model = build_momentum_nqs(k_max;
                 hidden_dim = 32, n_heads = 8,
                 arch = "resnet", n_blocks = 3, activation = "silu", use_norm = true,
-                feature_mode = fm, n_scale = 8.0f0, split_head = sh)
+                feature_mode = fm, n_scale = 8.0f0, split_head = sh, gated = gt)
             ps_cpu_raw, st_cpu = initialize_model(model, rng)
             ps_cpu = ComponentVector{Float32}(ps_cpu_raw)
             ps_gpu = cu(ps_cpu)
@@ -361,6 +383,17 @@ if GPU_OK
             OJ_gpu = jastrow_O(x_flat_gpu, ji_gpu, 8 / 3; linear = true)
             @test isapprox(Array(OJ_gpu), OJ_cpu; rtol = 1e-5, atol = 1e-5)
         end
+
+        # SPRING の GPU 動作・スカラアクセス禁止検証
+        O_sp_cpu = randn(rng, Float32, 32, 96)
+        E_sp_cpu = randn(rng, Float32, 32)
+        prev_sp_cpu = randn(rng, Float32, 96)
+        dp_sp_cpu = minSR_update(O_sp_cpu, E_sp_cpu, 100, 0.1f0, 0.99f0, 1f-3;
+                                 prev_delta = prev_sp_cpu, spring_mu = 0.85f0)
+        dp_sp_gpu = minSR_update(cu(O_sp_cpu), cu(E_sp_cpu), 100, 0.1f0, 0.99f0, 1f-3;
+                                 prev_delta = cu(prev_sp_cpu), spring_mu = 0.85f0)
+        @test dp_sp_gpu isa CuArray{Float32, 1}
+        @test isapprox(Array(dp_sp_gpu), dp_sp_cpu; rtol = 1e-4, atol = 1e-5)
     end
 else
     @testset "GPU テスト" begin
