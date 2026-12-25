@@ -129,6 +129,7 @@ function main()
     activation = String(get(model_config, "activation", "tanh"))
     use_norm = Bool(get(model_config, "use_norm", false))
     feature_mode = String(get(model_config, "feature_mode", "log"))
+    split_head = Bool(get(model_config, "split_head", false))
     jastrow_linear = Bool(get(model_config, "jastrow_linear", false))
     marshall_sign = Bool(get(model_config, "marshall_sign", false))
 
@@ -162,7 +163,7 @@ function main()
     nqs_model = build_momentum_nqs(k_max;
         hidden_dim = hidden_dim, n_heads = n_heads,
         arch = arch, n_blocks = n_blocks, activation = activation, use_norm = use_norm,
-        feature_mode = feature_mode, n_scale = n_particles)
+        feature_mode = feature_mode, n_scale = n_particles, split_head = split_head)
     ps_cpu, st_cpu = initialize_model(nqs_model, rng)
     e_start = 1
     ## ps_cpu, st_cpu = load_nqs_model("./data/n_scan_20261030/nqs_model_20354_epoch29000.jld2")
@@ -170,7 +171,7 @@ function main()
     ## ps_cpu, st_cpu = expand_params(ps_old, k_max - 1, k_max, nqs_model, rng)
     ## e_start = 3001
     nqs_length = Lux.parameterlength(ps_cpu)
-    println("モデル構成: arch=$(arch), hidden_dim=$(hidden_dim), n_blocks=$(n_blocks), act=$(activation), use_norm=$(use_norm), feat=$(feature_mode), jlin=$(jastrow_linear), n_heads=$(n_heads), marshall=$(marshall_sign), params=$(nqs_length)")
+    println("モデル構成: arch=$(arch), hidden_dim=$(hidden_dim), n_blocks=$(n_blocks), act=$(activation), use_norm=$(use_norm), feat=$(feature_mode), split_head=$(split_head), jlin=$(jastrow_linear), n_heads=$(n_heads), marshall=$(marshall_sign), params=$(nqs_length)")
 
     # 重み(ps)と状態(st)をGPUへ転送
     nqs_params = ComponentArray(ps_cpu) |> cu

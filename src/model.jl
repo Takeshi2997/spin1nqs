@@ -13,7 +13,7 @@ using Combinatorics
 export build_momentum_nqs, save_nqs_model, load_nqs_model, initialize_model, 
 eval_complex_network, eval_complex_network_real, eval_complex_network_imag, expand_params, expand_jastrow, 
 JastrowIndex, to_gpu, npair, jastrow_length, build_U, build_U_and_b, jastrow_O, jastrow_logpsi, NqsParametersWithJastrow, 
-save_jastrow, load_jastrow, RMSNormLayer, MomentumFeatureLayer, resolve_activation, resolve_feature_mode, encode_nqs_features
+save_jastrow, load_jastrow, RMSNormLayer, MomentumFeatureLayer, DualBranchHead, resolve_activation, resolve_feature_mode, encode_nqs_features
 
 const RMSNORM_EPS = 1.0f-6
 
@@ -109,6 +109,68 @@ function (l::MomentumFeatureLayer)(inputs::AbstractArray{Float32, 3}, ps, st)
     return encode_nqs_features(inputs, l.mode, l.n_scale), st
 end
 
+"""
+振幅ブランチ (amp: u_1..u_C) と位相ブランチ (phase: v_1..v_C) を分離した最終出力ヘッド。
+共有 ResNet 幹の出力 h [hidden_dim, nb] から独立な正規化・非線形層を経て u, v を生成し、
+_complex_logsumexp と互換な交互配列 [2*C, nb]（奇数行 u_c, 偶数行 v_c）として返す。
+"""
+struct DualBranchHead{A, P} <: Lux.AbstractLuxLayer
+    amp::A
+    phase::P
+    n_heads::Int
+end
+
+function build_dual_branch_head(hidden_dim::Int, n_heads::Int, act_fn, use_norm::Bool)
+    d_head = max(hidden_dim ÷ 2, 8)
+    if use_norm
+        amp = Chain(;
+            norm = RMSNormLayer(hidden_dim),
+            fc1  = Dense(hidden_dim => d_head, act_fn),
+            fc2  = Dense(d_head => n_heads),
+        )
+        phase = Chain(;
+            norm = RMSNormLayer(hidden_dim),
+            fc1  = Dense(hidden_dim => d_head, act_fn),
+            fc2  = Dense(d_head => n_heads),
+        )
+    else
+        amp = Chain(;
+            fc1 = Dense(hidden_dim => d_head, act_fn),
+            fc2 = Dense(d_head => n_heads),
+        )
+        phase = Chain(;
+            fc1 = Dense(hidden_dim => d_head, act_fn),
+            fc2 = Dense(d_head => n_heads),
+        )
+    end
+    return DualBranchHead(amp, phase, n_heads)
+end
+
+function Lux.initialparameters(rng::AbstractRNG, l::DualBranchHead)
+    return (
+        amp   = Lux.initialparameters(rng, l.amp),
+        phase = Lux.initialparameters(rng, l.phase),
+    )
+end
+
+function Lux.initialstates(rng::AbstractRNG, l::DualBranchHead)
+    return (
+        amp   = Lux.initialstates(rng, l.amp),
+        phase = Lux.initialstates(rng, l.phase),
+    )
+end
+
+Lux.parameterlength(l::DualBranchHead) = Lux.parameterlength(l.amp) + Lux.parameterlength(l.phase)
+Lux.statelength(l::DualBranchHead) = Lux.statelength(l.amp) + Lux.statelength(l.phase)
+
+function (l::DualBranchHead)(h::AbstractMatrix, ps, st)
+    u, st_amp   = l.amp(h, ps.amp, st.amp)          # [C, nb]
+    v, st_phase = l.phase(h, ps.phase, st.phase)    # [C, nb]
+    C, nb = size(u)
+    uv = cat(reshape(u, 1, C, nb), reshape(v, 1, C, nb); dims = 1)
+    return reshape(uv, 2 * C, nb), (amp = st_amp, phase = st_phase)
+end
+
 struct NqsParametersWithJastrow
     nqs_params::ComponentVector{Float32}              # NQSのパラメータ
     U::AbstractMatrix{Float32}                        # ジャストロー2体パラメータ [n, n]
@@ -132,6 +194,7 @@ NqsParametersWithJastrow(nqs_params, U, N, marshall_sign::Bool) =
 - use_norm     : true で各残差ブロック入口と出力前に RMSNorm を挿入（arch == "resnet" で有効）
 - feature_mode : "log"（既定・3 ch/モード）または "phys"（物理特徴 8 ch/モード、resnet 用）
 - n_scale      : feature_mode == "phys" 時の線形スケーリング基準（通常は粒子数 N）
+- split_head   : true で最終出力を振幅ブランチ (amp) と位相ブランチ (phase) の 2 系統に分離（resnet 用）
 """
 function build_momentum_nqs(k_max::Int;
                             hidden_dim::Int = 32,
@@ -141,7 +204,8 @@ function build_momentum_nqs(k_max::Int;
                             activation::AbstractString = "tanh",
                             use_norm::Bool = false,
                             feature_mode::AbstractString = "log",
-                            n_scale::Real = 1.0f0)
+                            n_scale::Real = 1.0f0,
+                            split_head::Bool = false)
     n_heads >= 1 || error("n_heads は 1 以上を指定してください（指定値: $n_heads）")
     n_blocks >= 1 || error("n_blocks は 1 以上を指定してください（指定値: $n_blocks）")
     n_modes = 2 * k_max + 1
@@ -150,6 +214,7 @@ function build_momentum_nqs(k_max::Int;
     arch_norm = lowercase(strip(arch))
     if arch_norm == "legacy"
         feat_sym === :log || error("feature_mode = \"$feature_mode\" は arch = \"resnet\" で指定してください")
+        !split_head || error("split_head = true は arch = \"resnet\" で指定してください")
         input_features = n_modes * 3
         # 既存チェックポイントと完全互換の 4 層 Chain
         return Chain(
@@ -188,10 +253,14 @@ function build_momentum_nqs(k_max::Int;
             end
             push!(layers, blk_sym => blk)
         end
-        if use_norm
-            push!(layers, :out_norm => RMSNormLayer(hidden_dim))
+        if split_head
+            push!(layers, :dual_head => build_dual_branch_head(hidden_dim, n_heads, act_fn, use_norm))
+        else
+            if use_norm
+                push!(layers, :out_norm => RMSNormLayer(hidden_dim))
+            end
+            push!(layers, :out_proj => Dense(hidden_dim => 2 * n_heads))
         end
-        push!(layers, :out_proj => Dense(hidden_dim => 2 * n_heads))
         return Chain(NamedTuple(layers))
     else
         error("未対応の arch です: $arch（\"legacy\" または \"resnet\" を指定してください）")
@@ -213,6 +282,21 @@ function _init_multihead_bias!(b)
     end
 end
 
+function _init_dualhead_bias!(b_u, b_v)
+    C = length(b_u)
+    C > 1 || return
+    b_u[1] = 0.0f0;  b_v[1] = 0.0f0
+    b_u[2] = -2.0f0; b_v[2] = Float32(π)
+    for c in 3:C
+        b_u[c] = -2.0f0
+        if C == 4
+            b_v[c] = c == 3 ? Float32(π / 2) : Float32(-π / 2)
+        else
+            b_v[c] = Float32(2π * (c - 2) / (C - 1))
+        end
+    end
+end
+
 """
 モデルの初期化と、GPU(CUDA)への転送準備を行うヘルパー関数。
 - n_heads > 1 の場合は、初期状態でヘッド 1（位相 0）を優勢にし、
@@ -226,7 +310,7 @@ function initialize_model(model, rng::AbstractRNG)
     ps, st = Lux.setup(rng, model)
     if haskey(ps, :layer_4) && haskey(ps.layer_4, :bias)
         _init_multihead_bias!(ps.layer_4.bias)
-    elseif haskey(ps, :out_proj)
+    elseif haskey(ps, :out_proj) || haskey(ps, :dual_head)
         # 残差ブロック数を数えて fc2 を小初期化
         n_blocks = count(k -> startswith(String(k), "block_"), keys(ps))
         res_scale = 0.2f0 / sqrt(Float32(max(n_blocks, 1)))
@@ -237,8 +321,10 @@ function initialize_model(model, rng::AbstractRNG)
                 blk_ps.fc2.bias   .= 0.0f0
             end
         end
-        if haskey(ps.out_proj, :bias)
+        if haskey(ps, :out_proj) && haskey(ps.out_proj, :bias)
             _init_multihead_bias!(ps.out_proj.bias)
+        elseif haskey(ps, :dual_head)
+            _init_dualhead_bias!(ps.dual_head.amp.fc2.bias, ps.dual_head.phase.fc2.bias)
         end
     end
     return ps, st

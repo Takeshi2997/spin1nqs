@@ -113,6 +113,64 @@ function _output_head_backward(out, W_out, H_last)
     return logψ, g_last, O_Wout, O_bout
 end
 
+function _branch_forward(h, br_ps, activation::AbstractString, use_norm::Bool)
+    if use_norm
+        u_in, xhat, inv_rms = _rmsnorm_forward(h, br_ps.norm.scale)
+    else
+        u_in, xhat, inv_rms = h, nothing, nothing
+    end
+    z1 = br_ps.fc1.weight * u_in .+ br_ps.fc1.bias
+    a1, da1 = _act_and_deriv(z1, activation)
+    out = br_ps.fc2.weight * a1 .+ br_ps.fc2.bias
+    return out, (u_in = u_in, xhat = xhat, inv_rms = inv_rms, a1 = a1, da1 = da1)
+end
+
+function _branch_backward(g_top, br_ps, cache, use_norm::Bool)
+    O_W2 = _outer_jacobian(g_top, cache.a1)
+    O_b2 = g_top
+    g_a1 = transpose(ComplexF32.(br_ps.fc2.weight)) * g_top
+
+    g_z1 = g_a1 .* ComplexF32.(cache.da1)
+    O_W1 = _outer_jacobian(g_z1, cache.u_in)
+    O_b1 = g_z1
+    g_in = transpose(ComplexF32.(br_ps.fc1.weight)) * g_z1
+
+    MT = typeof(O_W2)
+    if use_norm
+        O_norm, g_h = _rmsnorm_backward(g_in, br_ps.norm.scale, cache.xhat, cache.inv_rms)
+        return MT[O_norm, O_W1, O_b1, O_W2, O_b2], g_h
+    else
+        return MT[O_W1, O_b1, O_W2, O_b2], g_in
+    end
+end
+
+function _dual_head_forward_backward(h, dh_ps, activation::AbstractString)
+    use_norm = haskey(dh_ps.amp, :norm)
+    u, c_amp   = _branch_forward(h, dh_ps.amp,   activation, use_norm)  # [C, nb]
+    v, c_phase = _branch_forward(h, dh_ps.phase, activation, use_norm)  # [C, nb]
+    C, nb = size(u)
+
+    if C == 1
+        logψ = u[1, :] .+ 1.0f0im .* v[1, :]
+        g_u = similar(u, ComplexF32, 1, nb)
+        g_v = similar(v, ComplexF32, 1, nb)
+        g_u .= 1.0f0 + 0.0f0im
+        g_v .= 0.0f0 + 1.0f0im
+    else
+        m = maximum(u; dims = 1)
+        e = exp.((u .- m) .+ 1.0f0im .* v)
+        s = sum(e; dims = 1)
+        logψ = vec(m .+ log.(s))
+        w = e ./ s
+        g_u = w
+        g_v = 1.0f0im .* w
+    end
+
+    O_amp,   g_h_amp   = _branch_backward(g_u, dh_ps.amp,   c_amp,   use_norm)
+    O_phase, g_h_phase = _branch_backward(g_v, dh_ps.phase, c_phase, use_norm)
+    return logψ, (g_h_amp .+ g_h_phase), vcat(O_amp, O_phase)
+end
+
 # ============================================================
 # 前向き + 手書き Jacobian (非共役 O = ∂ log ψ / ∂θ)
 #   inputs       :: AbstractMatrix{Float32} [3*n_modes, nb]
@@ -125,7 +183,7 @@ function compute_O_bar(inputs::AbstractMatrix{Float32}, ps;
                        activation::AbstractString = "tanh",
                        feature_mode::AbstractString = "log",
                        n_scale::Real = 1.0f0)
-    if haskey(ps, :out_proj)
+    if haskey(ps, :out_proj) || haskey(ps, :dual_head)
         return _compute_O_bar_resnet(inputs, ps, activation, feature_mode, Float32(n_scale))
     else
         return _compute_O_bar_legacy(inputs, ps)
@@ -174,11 +232,11 @@ function _compute_O_bar_resnet(inputs::AbstractMatrix{Float32}, ps,
         x = encode_nqs_features(reshape(inputs, n_modes, 3, nb), feat_sym, n_scale)
     end
     W_in = ps.in_proj.weight;  b_in = ps.in_proj.bias
-    W_out = ps.out_proj.weight; b_out = ps.out_proj.bias
+    is_dual = haskey(ps, :dual_head)
 
     block_keys = [k for k in keys(ps) if startswith(String(k), "block_")]
     n_blocks = length(block_keys)
-    use_norm = haskey(ps, :out_norm)
+    use_norm = is_dual ? haskey(ps.dual_head.amp, :norm) : haskey(ps, :out_norm)
 
     # ---- 前向き（各残差ブロックの中間値をキャッシュ） ----
     h = W_in * x .+ b_in                                # [d, nb]
@@ -205,22 +263,28 @@ function _compute_O_bar_resnet(inputs::AbstractMatrix{Float32}, ps,
         h = h .+ (blk.fc2.weight * a1 .+ blk.fc2.bias)
     end
 
-    if use_norm
-        h_out, out_xhat, out_inv_rms = _rmsnorm_forward(h, ps.out_norm.scale)
+    # ---- 出力ヘッド（単一ヘッドまたは振幅・位相分離デュアルヘッド） ----
+    if is_dual
+        logψ, g, O_head_parts = _dual_head_forward_backward(h, ps.dual_head, activation)
+        MT = eltype(O_head_parts)
     else
-        h_out = h
+        W_out = ps.out_proj.weight; b_out = ps.out_proj.bias
+        if use_norm
+            h_out, out_xhat, out_inv_rms = _rmsnorm_forward(h, ps.out_norm.scale)
+        else
+            h_out = h
+        end
+        out = W_out * h_out .+ b_out
+        logψ, g, O_Wout, O_bout = _output_head_backward(out, W_out, h_out)
+        MT = typeof(O_Wout)
+        if use_norm
+            O_out_norm, g = _rmsnorm_backward(g, ps.out_norm.scale, out_xhat, out_inv_rms)
+            O_head_parts = MT[O_out_norm, O_Wout, O_bout]
+        else
+            O_head_parts = MT[O_Wout, O_bout]
+        end
     end
-    out = W_out * h_out .+ b_out
 
-    # ---- 逆向き ----
-    logψ, g, O_Wout, O_bout = _output_head_backward(out, W_out, h_out)
-
-    O_out_norm = nothing
-    if use_norm
-        O_out_norm, g = _rmsnorm_backward(g, ps.out_norm.scale, out_xhat, out_inv_rms)
-    end
-
-    MT = typeof(O_Wout)
     O_blocks = Vector{Vector{MT}}(undef, n_blocks)
     for bi in n_blocks:-1:1
         blk = getproperty(ps, block_keys[bi])
@@ -254,10 +318,7 @@ function _compute_O_bar_resnet(inputs::AbstractMatrix{Float32}, ps,
     for bi in 1:n_blocks
         append!(O_parts, O_blocks[bi])
     end
-    if use_norm
-        push!(O_parts, O_out_norm)
-    end
-    push!(O_parts, O_Wout, O_bout)
+    append!(O_parts, O_head_parts)
 
     Ō = reduce(vcat, O_parts)
     return Ō, logψ

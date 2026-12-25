@@ -138,13 +138,17 @@ end
     x_flat = reshape(x, :, nb)
 
     configs = [
-        (n_blocks = 1, activation = "tanh", use_norm = false, n_heads = 1, feature_mode = "log"),
-        (n_blocks = 2, activation = "tanh", use_norm = true,  n_heads = 4, feature_mode = "log"),
-        (n_blocks = 2, activation = "silu", use_norm = false, n_heads = 4, feature_mode = "log"),
-        (n_blocks = 3, activation = "silu", use_norm = true,  n_heads = 1, feature_mode = "log"),
-        (n_blocks = 3, activation = "silu", use_norm = true,  n_heads = 8, feature_mode = "log"),
-        (n_blocks = 2, activation = "tanh", use_norm = true,  n_heads = 4, feature_mode = "phys"),
-        (n_blocks = 3, activation = "silu", use_norm = true,  n_heads = 8, feature_mode = "phys"),
+        (n_blocks = 1, activation = "tanh", use_norm = false, n_heads = 1, feature_mode = "log",  split_head = false),
+        (n_blocks = 2, activation = "tanh", use_norm = true,  n_heads = 4, feature_mode = "log",  split_head = false),
+        (n_blocks = 2, activation = "silu", use_norm = false, n_heads = 4, feature_mode = "log",  split_head = false),
+        (n_blocks = 3, activation = "silu", use_norm = true,  n_heads = 1, feature_mode = "log",  split_head = false),
+        (n_blocks = 3, activation = "silu", use_norm = true,  n_heads = 8, feature_mode = "log",  split_head = false),
+        (n_blocks = 2, activation = "tanh", use_norm = true,  n_heads = 4, feature_mode = "phys", split_head = false),
+        (n_blocks = 3, activation = "silu", use_norm = true,  n_heads = 8, feature_mode = "phys", split_head = false),
+        (n_blocks = 2, activation = "silu", use_norm = false, n_heads = 1, feature_mode = "log",  split_head = true),
+        (n_blocks = 2, activation = "tanh", use_norm = true,  n_heads = 4, feature_mode = "log",  split_head = true),
+        (n_blocks = 3, activation = "silu", use_norm = true,  n_heads = 8, feature_mode = "log",  split_head = true),
+        (n_blocks = 3, activation = "silu", use_norm = true,  n_heads = 8, feature_mode = "phys", split_head = true),
     ]
 
     for cfg in configs
@@ -153,7 +157,8 @@ end
             hidden_dim = 16, n_heads = cfg.n_heads,
             arch = "resnet", n_blocks = cfg.n_blocks,
             activation = cfg.activation, use_norm = cfg.use_norm,
-            feature_mode = cfg.feature_mode, n_scale = n_scale)
+            feature_mode = cfg.feature_mode, n_scale = n_scale,
+            split_head = cfg.split_head)
         ps_raw, st = initialize_model(model, rng)
         ps = ComponentVector{Float32}(ps_raw)
         ps .+= 0.05f0 .* randn(rng, Float32, length(ps))
@@ -173,11 +178,11 @@ end
     # expand_params の resnet 対応確認（log / phys 両方で k_max=2 -> 4 のゼロ埋め配置が厳密一致）
     x_pad = zeros(Float32, 9, 3, nb)
     x_pad[3:7, :, :] .= x
-    for fm in ("log", "phys")
+    for fm in ("log", "phys"), sh in (false, true)
         m_old = build_momentum_nqs(2; hidden_dim = 16, n_heads = 4, arch = "resnet", n_blocks = 2,
-            activation = "silu", use_norm = true, feature_mode = fm, n_scale = 8.0f0)
+            activation = "silu", use_norm = true, feature_mode = fm, n_scale = 8.0f0, split_head = sh)
         m_new = build_momentum_nqs(4; hidden_dim = 16, n_heads = 4, arch = "resnet", n_blocks = 2,
-            activation = "silu", use_norm = true, feature_mode = fm, n_scale = 8.0f0)
+            activation = "silu", use_norm = true, feature_mode = fm, n_scale = 8.0f0, split_head = sh)
         ps_old_raw, st_old = initialize_model(m_old, rng)
         ps_old = ComponentVector{Float32}(ps_old_raw)
         ps_new, st_new = expand_params(ps_old, 2, 4, m_new, rng)
@@ -323,11 +328,11 @@ if GPU_OK
         x_gpu = cu(x_cpu)
         x_flat_gpu = cu(x_flat_cpu)
 
-        for fm in ("log", "phys")
+        for (fm, sh) in (("log", false), ("phys", false), ("log", true))
             model = build_momentum_nqs(k_max;
                 hidden_dim = 32, n_heads = 8,
                 arch = "resnet", n_blocks = 3, activation = "silu", use_norm = true,
-                feature_mode = fm, n_scale = 8.0f0)
+                feature_mode = fm, n_scale = 8.0f0, split_head = sh)
             ps_cpu_raw, st_cpu = initialize_model(model, rng)
             ps_cpu = ComponentVector{Float32}(ps_cpu_raw)
             ps_gpu = cu(ps_cpu)

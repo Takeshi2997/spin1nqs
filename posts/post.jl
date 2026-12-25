@@ -112,6 +112,7 @@ function main()
     activation = String(get(model_config, "activation", "tanh"))
     use_norm = Bool(get(model_config, "use_norm", false))
     feature_mode = String(get(model_config, "feature_mode", "log"))
+    split_head = Bool(get(model_config, "split_head", false))
     marshall_sign = Bool(get(model_config, "marshall_sign", false))
 
     # ハミルトニアン係数（renorm=true のときは裸の結合 c0b, c1b を渡す）
@@ -139,7 +140,7 @@ function main()
     nqs_model = build_momentum_nqs(k_max;
         hidden_dim = hidden_dim, n_heads = n_heads,
         arch = arch, n_blocks = n_blocks, activation = activation, use_norm = use_norm,
-        feature_mode = feature_mode, n_scale = n_particles)
+        feature_mode = feature_mode, n_scale = n_particles, split_head = split_head)
     cp(srcdir * filename, dirname * filename, force=true)
     cp(srcdir * "/config.toml", dirname * "/config.toml", force=true)
     cp(srcdir * "/data.txt", dirname * "/data.txt", force=true)

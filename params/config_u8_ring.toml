@@ -48,6 +48,7 @@ n_blocks = 1
 activation = "tanh"
 use_norm = false
 feature_mode = "log"
+split_head = false
 jastrow_linear = false
 marshall_sign = true
 

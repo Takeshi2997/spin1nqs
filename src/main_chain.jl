@@ -108,6 +108,9 @@ function parse_commandline()
         "--feature_mode"
             help = "入力特徴量モード (log: 3ch / phys: 8ch 物理特徴)"
             arg_type = String
+        "--split_head"
+            help = "最終出力の振幅・位相ブランチ分離 (true / false)"
+            arg_type = String
         "--jastrow_linear"
             help = "Jastrow への 1 体線形項 b^T x の追加 (true / false)"
             arg_type = String
@@ -357,6 +360,16 @@ function main()
     if args["feature_mode"] !== nothing
         model_config["feature_mode"] = lowercase(strip(args["feature_mode"]))
     end
+    if args["split_head"] !== nothing
+        s_sh = lowercase(strip(args["split_head"]))
+        if s_sh in ("true", "1", "yes")
+            model_config["split_head"] = true
+        elseif s_sh in ("false", "0", "no")
+            model_config["split_head"] = false
+        else
+            error("--split_head は true または false を指定してください（指定値: $(args["split_head"])）")
+        end
+    end
     if args["jastrow_linear"] !== nothing
         s_jl = lowercase(strip(args["jastrow_linear"]))
         if s_jl in ("true", "1", "yes")
@@ -370,7 +383,8 @@ function main()
     # --arch 未指定でも resnet 専用オプションが指定されていれば自動で resnet に切替
     if args["arch"] === nothing &&
        (args["n_blocks"] !== nothing || args["activation"] !== nothing || args["use_norm"] !== nothing ||
-        lowercase(strip(String(get(model_config, "feature_mode", "log")))) != "log") &&
+        lowercase(strip(String(get(model_config, "feature_mode", "log")))) != "log" ||
+        Bool(get(model_config, "split_head", false))) &&
        lowercase(strip(String(get(model_config, "arch", "legacy")))) == "legacy"
         model_config["arch"] = "resnet"
     end
@@ -381,6 +395,7 @@ function main()
     activation = String(get(model_config, "activation", "tanh"))
     use_norm = Bool(get(model_config, "use_norm", false))
     feature_mode = String(get(model_config, "feature_mode", "log"))
+    split_head = Bool(get(model_config, "split_head", false))
     jastrow_linear = Bool(get(model_config, "jastrow_linear", false))
     marshall_sign = Bool(get(model_config, "marshall_sign", false))
 
@@ -420,7 +435,7 @@ function main()
     nqs_model = build_momentum_nqs(k_max;
         hidden_dim = hidden_dim, n_heads = n_heads,
         arch = arch, n_blocks = n_blocks, activation = activation, use_norm = use_norm,
-        feature_mode = feature_mode, n_scale = n_particles)
+        feature_mode = feature_mode, n_scale = n_particles, split_head = split_head)
     ji = to_gpu(JastrowIndex(3 * (2 * k_max + 1)))
     J = CUDA.zeros(Float32, jastrow_length(ji, jastrow_linear))
     initfilename = args["init"]
@@ -457,7 +472,7 @@ function main()
     elseif length(J) == npair(ji) + ji.n && !jastrow_linear
         jastrow_linear = true
     end
-    println("モデル構成: arch=$(arch), hidden_dim=$(hidden_dim), n_blocks=$(n_blocks), act=$(activation), use_norm=$(use_norm), feat=$(feature_mode), jlin=$(jastrow_linear), n_heads=$(n_heads), marshall=$(marshall_sign), params=$(nqs_length)+$(length(J))")
+    println("モデル構成: arch=$(arch), hidden_dim=$(hidden_dim), n_blocks=$(n_blocks), act=$(activation), use_norm=$(use_norm), feat=$(feature_mode), split_head=$(split_head), jlin=$(jastrow_linear), n_heads=$(n_heads), marshall=$(marshall_sign), params=$(nqs_length)+$(length(J))")
     U, b_j = build_U_and_b(J, ji)
 
     n_length = nqs_length + length(J)
