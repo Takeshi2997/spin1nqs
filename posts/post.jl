@@ -111,6 +111,7 @@ function main()
     n_blocks = Int(get(model_config, "n_blocks", 1))
     activation = String(get(model_config, "activation", "tanh"))
     use_norm = Bool(get(model_config, "use_norm", false))
+    feature_mode = String(get(model_config, "feature_mode", "log"))
     marshall_sign = Bool(get(model_config, "marshall_sign", false))
 
     # ハミルトニアン係数（renorm=true のときは裸の結合 c0b, c1b を渡す）
@@ -137,7 +138,8 @@ function main()
     # B. 複素数出力NQSモデルの構築 (出力 2*n_heads ch)
     nqs_model = build_momentum_nqs(k_max;
         hidden_dim = hidden_dim, n_heads = n_heads,
-        arch = arch, n_blocks = n_blocks, activation = activation, use_norm = use_norm)
+        arch = arch, n_blocks = n_blocks, activation = activation, use_norm = use_norm,
+        feature_mode = feature_mode, n_scale = n_particles)
     cp(srcdir * filename, dirname * filename, force=true)
     cp(srcdir * "/config.toml", dirname * "/config.toml", force=true)
     cp(srcdir * "/data.txt", dirname * "/data.txt", force=true)
@@ -151,15 +153,14 @@ function main()
     nqs_params = ComponentArray(ps_cpu) |> cu
     st = st_cpu |> cu
 
-    ## Jastrow用のインデックス
+    ## Jastrow用のインデックス（2体のみ / 1体線形項ありを自動判別）
     cp(srcdir * filename_jastrow, dirname * filename_jastrow, force=true)
     ji = to_gpu(JastrowIndex(3 * (2 * k_max + 1)))
-    J = CUDA.zeros(Float32, npair(ji))
     J = load_jastrow(dirname * filename_jastrow) |> cu
-    U = build_U(J, ji)
+    U, b_j = build_U_and_b(J, ji)
 
     ## 結合パラメータ
-    ps = NqsParametersWithJastrow(nqs_params, U, n_particles, marshall_sign)
+    ps = NqsParametersWithJastrow(nqs_params, U, b_j, n_particles, marshall_sign)
 
     # C. サンプラーバッファの確保（全 |q| ≤ 2k_max をカバーする上限）
     sampler = MCMCSampler(basis)

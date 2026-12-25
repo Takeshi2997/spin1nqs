@@ -128,6 +128,8 @@ function main()
     n_blocks = Int(get(model_config, "n_blocks", 1))
     activation = String(get(model_config, "activation", "tanh"))
     use_norm = Bool(get(model_config, "use_norm", false))
+    feature_mode = String(get(model_config, "feature_mode", "log"))
+    jastrow_linear = Bool(get(model_config, "jastrow_linear", false))
     marshall_sign = Bool(get(model_config, "marshall_sign", false))
 
     # IO設定の読み込み
@@ -159,7 +161,8 @@ function main()
     # B. 複素数出力NQSモデルの構築 (出力 2*n_heads ch)
     nqs_model = build_momentum_nqs(k_max;
         hidden_dim = hidden_dim, n_heads = n_heads,
-        arch = arch, n_blocks = n_blocks, activation = activation, use_norm = use_norm)
+        arch = arch, n_blocks = n_blocks, activation = activation, use_norm = use_norm,
+        feature_mode = feature_mode, n_scale = n_particles)
     ps_cpu, st_cpu = initialize_model(nqs_model, rng)
     e_start = 1
     ## ps_cpu, st_cpu = load_nqs_model("./data/n_scan_20261030/nqs_model_20354_epoch29000.jld2")
@@ -167,7 +170,7 @@ function main()
     ## ps_cpu, st_cpu = expand_params(ps_old, k_max - 1, k_max, nqs_model, rng)
     ## e_start = 3001
     nqs_length = Lux.parameterlength(ps_cpu)
-    println("モデル構成: arch=$(arch), hidden_dim=$(hidden_dim), n_blocks=$(n_blocks), act=$(activation), use_norm=$(use_norm), n_heads=$(n_heads), marshall=$(marshall_sign), params=$(nqs_length)")
+    println("モデル構成: arch=$(arch), hidden_dim=$(hidden_dim), n_blocks=$(n_blocks), act=$(activation), use_norm=$(use_norm), feat=$(feature_mode), jlin=$(jastrow_linear), n_heads=$(n_heads), marshall=$(marshall_sign), params=$(nqs_length)")
 
     # 重み(ps)と状態(st)をGPUへ転送
     nqs_params = ComponentArray(ps_cpu) |> cu
@@ -175,15 +178,15 @@ function main()
 
     ## Jastrow用のインデックス
     ji = to_gpu(JastrowIndex(3 * (2 * k_max + 1)))
-    J = CUDA.zeros(Float32, npair(ji))
+    J = CUDA.zeros(Float32, jastrow_length(ji, jastrow_linear))
     ## J = load_jastrow("./data/n_scan_20261030/jastrow_378_epoch29000.jld2") |> cu
     ## J_old = load_jastrow("./data/n_scan_20261015/jastrow_120_epoch30000.jld2")
     ## J = expand_jastrow(J_old, k_max - 1, k_max; s_old=(n_particles - 4) / 3, s_new=n_particles / 3) |> cu
-    U = build_U(J, ji)
-    n_length = nqs_length + npair(ji)
+    U, b_j = build_U_and_b(J, ji)
+    n_length = nqs_length + length(J)
 
     ## 結合パラメータ
-    ps = NqsParametersWithJastrow(nqs_params, U, n_particles, marshall_sign)
+    ps = NqsParametersWithJastrow(nqs_params, U, b_j, n_particles, marshall_sign)
 
     # C. サンプラーバッファの確保
     sampler = MCMCSampler(basis)
@@ -259,8 +262,9 @@ function main()
             ## report("Compute local Energy")
             ## O_c = compute_jacobian(nqs_model, inputs_c, ps, st)  # [n_params, length(c)]
             inputs_tmp = reshape(inputs_c, (2 * k_max + 1) * 3, :)
-            ON_c, _ = compute_O_bar(inputs_tmp, ps.nqs_params; activation = activation)
-            O_c = vcat(ON_c, ComplexF32.(jastrow_O(inputs_tmp, ji, n_particles / 3)))
+            ON_c, _ = compute_O_bar(inputs_tmp, ps.nqs_params;
+                activation = activation, feature_mode = feature_mode, n_scale = n_particles)
+            O_c = vcat(ON_c, ComplexF32.(jastrow_O(inputs_tmp, ji, n_particles / 3; linear = jastrow_linear)))
             ## report("Compute jacobian")
           
             w = w_lst[c]
@@ -343,8 +347,8 @@ function main()
         ## println("norm of delta_p_nqs = $(sqrt(sum(abs2, delta_p_nqs))), norm of delta_p_J = $(sqrt(sum(abs2, delta_p_J)))")
         nqs_params .= nqs_params .- lr_cur .* delta_p_nqs
         J .= J .- lr_cur .* delta_p_J
-        U = build_U(J, ji)
-        ps = NqsParametersWithJastrow(nqs_params, U, n_particles, marshall_sign)
+        U, b_j = build_U_and_b(J, ji)
+        ps = NqsParametersWithJastrow(nqs_params, U, b_j, n_particles, marshall_sign)
 
         ## report("End")
         ## end

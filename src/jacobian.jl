@@ -115,15 +115,18 @@ end
 
 # ============================================================
 # 前向き + 手書き Jacobian (非共役 O = ∂ log ψ / ∂θ)
-#   inputs     :: AbstractMatrix{Float32} [n_in, nb]
-#   activation :: "tanh" または "silu"（arch == "resnet" で使用）
+#   inputs       :: AbstractMatrix{Float32} [3*n_modes, nb]
+#   activation   :: "tanh" または "silu"（arch == "resnet" で使用）
+#   feature_mode :: "log" (3 ch/モード) または "phys" (8 ch/モード)
+#   n_scale      :: feature_mode == "phys" 時の線形スケーリング基準（粒子数 N）
 #   戻り値: Ō [n_params, nb] ComplexF32,  logψ [nb] ComplexF32
-#   - legacy (layer_2/3/4) および resnet (in_proj/block_*/out_norm/out_proj) に自動対応
-#   - n_heads = size(W_out, 1) ÷ 2 >= 1（複素 Log-Sum-Exp 出力）に一般対応
 # ============================================================
-function compute_O_bar(inputs::AbstractMatrix{Float32}, ps; activation::AbstractString = "tanh")
+function compute_O_bar(inputs::AbstractMatrix{Float32}, ps;
+                       activation::AbstractString = "tanh",
+                       feature_mode::AbstractString = "log",
+                       n_scale::Real = 1.0f0)
     if haskey(ps, :out_proj)
-        return _compute_O_bar_resnet(inputs, ps, activation)
+        return _compute_O_bar_resnet(inputs, ps, activation, feature_mode, Float32(n_scale))
     else
         return _compute_O_bar_legacy(inputs, ps)
     end
@@ -158,8 +161,18 @@ function _compute_O_bar_legacy(inputs::AbstractMatrix{Float32}, ps)
     return Ō, logψ
 end
 
-function _compute_O_bar_resnet(inputs::AbstractMatrix{Float32}, ps, activation::AbstractString)
-    x = log.(1 .+ inputs)
+function _compute_O_bar_resnet(inputs::AbstractMatrix{Float32}, ps,
+                               activation::AbstractString,
+                               feature_mode::AbstractString,
+                               n_scale::Float32)
+    feat_sym = resolve_feature_mode(feature_mode)
+    if feat_sym === :log
+        x = log.(1.0f0 .+ inputs)
+    else
+        n_in_raw, nb = size(inputs)
+        n_modes = n_in_raw ÷ 3
+        x = encode_nqs_features(reshape(inputs, n_modes, 3, nb), feat_sym, n_scale)
+    end
     W_in = ps.in_proj.weight;  b_in = ps.in_proj.bias
     W_out = ps.out_proj.weight; b_out = ps.out_proj.bias
 

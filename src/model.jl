@@ -12,8 +12,8 @@ using Combinatorics
 
 export build_momentum_nqs, save_nqs_model, load_nqs_model, initialize_model, 
 eval_complex_network, eval_complex_network_real, eval_complex_network_imag, expand_params, expand_jastrow, 
-JastrowIndex, to_gpu, npair, build_U, jastrow_O, jastrow_logpsi, NqsParametersWithJastrow, 
-save_jastrow, load_jastrow, RMSNormLayer, resolve_activation
+JastrowIndex, to_gpu, npair, jastrow_length, build_U, build_U_and_b, jastrow_O, jastrow_logpsi, NqsParametersWithJastrow, 
+save_jastrow, load_jastrow, RMSNormLayer, MomentumFeatureLayer, resolve_activation, resolve_feature_mode, encode_nqs_features
 
 const RMSNORM_EPS = 1.0f-6
 
@@ -51,23 +51,87 @@ function resolve_activation(name::AbstractString)
     end
 end
 
-struct NqsParametersWithJastrow
-    nqs_params::ComponentVector{Float32}   # NQSのパラメータ
-    U::AbstractMatrix{Float32}             # ジャストローパラメータ
-    N::Int                                 # 系の粒子数
-    marshall_sign::Bool                    # true のとき反強磁性一重項の基準符号 (-1)^{N_+} (+iπ N_+) を付与
+"""特徴量モード名 ("log" / "phys") を Symbol に変換する"""
+function resolve_feature_mode(name::AbstractString)
+    s = lowercase(strip(name))
+    if s == "log"
+        return :log
+    elseif s == "phys"
+        return :phys
+    else
+        error("未対応の feature_mode です: $name（\"log\" または \"phys\" を指定してください）")
+    end
 end
-NqsParametersWithJastrow(nqs_params, U, N) = NqsParametersWithJastrow(nqs_params, U, N, false)
+resolve_feature_mode(sym::Symbol) = (sym === :log || sym === :phys) ? sym : error("未対応の feature_mode です: $sym")
+
+"""
+波数空間の占有数テンソル inputs [n_modes, 3, nb] を NN 入力行列 [D_in, nb] に変換する。
+- :log  : log(1 + n_{k,m}) のみ（D_in = 3 * n_modes、従来互換）
+- :phys : 1モードあたり 8 チャネル（D_in = 8 * n_modes）
+          1..3: log(1 + n_{k,m})
+          4..6: n_{k,m} / N
+          7   : log(1 + Σ_m n_{k,m})
+          8   : ((n_{k,+1} - n_{k,-1}) / N)^2
+"""
+function encode_nqs_features(inputs::AbstractArray{Float32, 3}, mode::Symbol, n_scale::Float32)
+    nb = size(inputs, 3)
+    if mode === :log
+        return reshape(log.(1.0f0 .+ inputs), :, nb)
+    elseif mode === :phys
+        invN  = 1.0f0 / max(n_scale, 1.0f0)
+        f_log = log.(1.0f0 .+ inputs)                                       # [n_modes, 3, nb]
+        f_lin = inputs .* invN                                              # [n_modes, 3, nb]
+        f_nk  = log.(1.0f0 .+ sum(inputs; dims = 2))                        # [n_modes, 1, nb]
+        mk    = @view(inputs[:, 3:3, :]) .- @view(inputs[:, 1:1, :])        # [n_modes, 1, nb]
+        f_mk2 = (mk .* invN) .^ 2                                           # [n_modes, 1, nb]
+        return reshape(cat(f_log, f_lin, f_nk, f_mk2; dims = 2), :, nb)     # [8 * n_modes, nb]
+    else
+        error("未対応の feature_mode です: $mode")
+    end
+end
+
+"""
+パラメータなしの入力特徴量エンコーダ層（Lux.Chain の先頭に配置）。
+"""
+struct MomentumFeatureLayer <: Lux.AbstractLuxLayer
+    mode::Symbol
+    n_scale::Float32
+end
+MomentumFeatureLayer(mode::AbstractString, n_scale::Real) =
+    MomentumFeatureLayer(resolve_feature_mode(mode), Float32(n_scale))
+
+Lux.initialparameters(::AbstractRNG, ::MomentumFeatureLayer) = NamedTuple()
+Lux.initialstates(::AbstractRNG, ::MomentumFeatureLayer) = NamedTuple()
+Lux.parameterlength(::MomentumFeatureLayer) = 0
+Lux.statelength(::MomentumFeatureLayer) = 0
+
+function (l::MomentumFeatureLayer)(inputs::AbstractArray{Float32, 3}, ps, st)
+    return encode_nqs_features(inputs, l.mode, l.n_scale), st
+end
+
+struct NqsParametersWithJastrow
+    nqs_params::ComponentVector{Float32}              # NQSのパラメータ
+    U::AbstractMatrix{Float32}                        # ジャストロー2体パラメータ [n, n]
+    b::Union{Nothing, AbstractVector{Float32}}        # ジャストロー1体線形パラメータ [n]（未使用時 nothing）
+    N::Int                                            # 系の粒子数
+    marshall_sign::Bool                               # true のとき反強磁性一重項の基準符号 (-1)^{N_+} を付与
+end
+NqsParametersWithJastrow(nqs_params, U, N) =
+    NqsParametersWithJastrow(nqs_params, U, nothing, N, false)
+NqsParametersWithJastrow(nqs_params, U, N, marshall_sign::Bool) =
+    NqsParametersWithJastrow(nqs_params, U, nothing, N, marshall_sign)
 
 """
 波数空間のスピン1ボゾン系向けNQSを構築する関数
-- hidden_dim : 隠れ層の幅
-- n_heads    : 出力の複素 Log-Sum-Exp チャネル数（既定 1。4〜8 で符号反転ノードを滑らかに表現）
-- arch       : "legacy"（従来の1段SkipConnection、旧チェックポイント互換）
-               または "resnet"（Pre-Norm 2層残差ブロック × n_blocks 段）
-- n_blocks   : arch == "resnet" 時の残差ブロック数（1 以上）
-- activation : "tanh" または "silu"（arch == "resnet" で有効）
-- use_norm   : true で各残差ブロック入口と出力前に RMSNorm を挿入（arch == "resnet" で有効）
+- hidden_dim   : 隠れ層の幅
+- n_heads      : 出力の複素 Log-Sum-Exp チャネル数（既定 1。4〜8 で符号反転ノードを滑らかに表現）
+- arch         : "legacy"（従来の1段SkipConnection、旧チェックポイント互換）
+                 または "resnet"（Pre-Norm 2層残差ブロック × n_blocks 段）
+- n_blocks     : arch == "resnet" 時の残差ブロック数（1 以上）
+- activation   : "tanh" または "silu"（arch == "resnet" で有効）
+- use_norm     : true で各残差ブロック入口と出力前に RMSNorm を挿入（arch == "resnet" で有効）
+- feature_mode : "log"（既定・3 ch/モード）または "phys"（物理特徴 8 ch/モード、resnet 用）
+- n_scale      : feature_mode == "phys" 時の線形スケーリング基準（通常は粒子数 N）
 """
 function build_momentum_nqs(k_max::Int;
                             hidden_dim::Int = 32,
@@ -75,14 +139,18 @@ function build_momentum_nqs(k_max::Int;
                             arch::AbstractString = "legacy",
                             n_blocks::Int = 1,
                             activation::AbstractString = "tanh",
-                            use_norm::Bool = false)
+                            use_norm::Bool = false,
+                            feature_mode::AbstractString = "log",
+                            n_scale::Real = 1.0f0)
     n_heads >= 1 || error("n_heads は 1 以上を指定してください（指定値: $n_heads）")
     n_blocks >= 1 || error("n_blocks は 1 以上を指定してください（指定値: $n_blocks）")
     n_modes = 2 * k_max + 1
-    input_features = n_modes * 3 # (波数モード数) × (スピン3成分)
+    feat_sym = resolve_feature_mode(feature_mode)
 
     arch_norm = lowercase(strip(arch))
     if arch_norm == "legacy"
+        feat_sym === :log || error("feature_mode = \"$feature_mode\" は arch = \"resnet\" で指定してください")
+        input_features = n_modes * 3
         # 既存チェックポイントと完全互換の 4 層 Chain
         return Chain(
             FlattenLayer(),
@@ -92,8 +160,10 @@ function build_momentum_nqs(k_max::Int;
         )
     elseif arch_norm == "resnet"
         act_fn = resolve_activation(activation)
+        n_ch = feat_sym === :phys ? 8 : 3
+        input_features = n_modes * n_ch
         layers = Pair{Symbol, Any}[
-            :flatten => FlattenLayer(),
+            :flatten => MomentumFeatureLayer(feat_sym, Float32(n_scale)),
             :in_proj => Dense(input_features => hidden_dim),
         ]
         for b in 1:n_blocks
@@ -190,12 +260,16 @@ function _complex_logsumexp(outputs)
     return vec(m .+ log.(s))                        # [nb]    ComplexF32
 end
 
+@inline _uses_feature_layer(model) =
+    hasproperty(model, :layers) && first(model.layers) isa MomentumFeatureLayer
+
 """
 与えられた入力に対して、複素数の波動関数を評価する関数
 """
 function eval_complex_network(model, inputs, ps::ComponentVector, st)
     # 入力は [n_modes, 3, n_walkers] の形状を想定
-    outputs, _ = Lux.apply(model, log.(1 .+ inputs), ps, st)
+    model_in = _uses_feature_layer(model) ? inputs : log.(1 .+ inputs)
+    outputs, _ = Lux.apply(model, model_in, ps, st)
     return _complex_logsumexp(outputs)
 end
 
@@ -238,10 +312,11 @@ function expand_params(ps_old::ComponentVector, k_max_old::Int, k_max_new::Int,
         ps_new.layer_4.weight .= ps_old.layer_4.weight
         ps_new.layer_4.bias   .= ps_old.layer_4.bias
     elseif haskey(ps_old, :in_proj)
-        # --- resnet: in_proj の列をオフセットコピー、残差ブロック・出力層はそのままコピー ---
+        # --- resnet: in_proj の列をオフセットコピー（3ch / 8ch どちらにも自動対応） ---
         W_old = ps_old.in_proj.weight
+        n_ch = size(W_old, 2) ÷ n_old
         ps_new.in_proj.weight .= 0.0f0
-        for s in 1:3, m in 1:n_old
+        for s in 1:n_ch, m in 1:n_old
             col_old = (s - 1) * n_old + m
             col_new = (s - 1) * n_new + m + offset
             ps_new.in_proj.weight[:, col_new] .= W_old[:, col_old]
@@ -268,14 +343,27 @@ end
 JastrowIndex(n::Int) = JastrowIndex(n, [(j - 1) * n + i for j in 1:n for i in 1:j])
 to_gpu(ji::JastrowIndex) = JastrowIndex(ji.n, CuArray(ji.lin))
 npair(ji::JastrowIndex) = length(ji.lin)
- 
+jastrow_length(ji::JastrowIndex, linear::Bool = false) = linear ? npair(ji) + ji.n : npair(ji)
+
 # ------------------------------------------------------------
 # θ → U (パラメータ更新ごとに1回。カーネル1回の散布)
 # ------------------------------------------------------------
 function build_U(J::AbstractVector{T}, ji::JastrowIndex) where {T}
     U = fill!(similar(J, ji.n, ji.n), zero(T))
-    U[ji.lin] .= J
+    U[ji.lin] .= @view J[1:npair(ji)]
     return U
+end
+
+function build_U_and_b(J::AbstractVector{T}, ji::JastrowIndex) where {T}
+    np = npair(ji)
+    U = build_U(J, ji)
+    if length(J) == np
+        return U, nothing
+    elseif length(J) == np + ji.n
+        return U, J[np+1:end]
+    else
+        error("Jastrow ベクトル長 $(length(J)) が期待値 $(np) または $(np + ji.n) と一致しません")
+    end
 end
  
 @inline packed(i::Int, j::Int) = j * (j - 1) ÷ 2 + i          # θ 上の番号 (i ≤ j)
@@ -292,14 +380,23 @@ function expand_jastrow(θ_old, k_old::Int, k_new::Int;
                         s_old::Real = 1, s_new::Real = 1)
     n_old = 3 * (2k_old + 1)
     n_new = 3 * (2k_new + 1)
-    θ_new = zeros(Float32, n_new * (n_new + 1) ÷ 2)
-    r = Float32((s_new / s_old)^2)
+    np_old = n_old * (n_old + 1) ÷ 2
+    np_new = n_new * (n_new + 1) ÷ 2
+    has_lin = length(θ_old) == np_old + n_old
+    θ_new = zeros(Float32, has_lin ? np_new + n_new : np_new)
+    r2 = Float32((s_new / s_old)^2)
     for j in 1:n_old, i in 1:j
         a = cellmap(i, k_old, k_new)
         b = cellmap(j, k_old, k_new)
-        θ_new[packed(a, b)] = θ_old[packed(i, j)] * r
+        θ_new[packed(a, b)] = θ_old[packed(i, j)] * r2
     end
-    
+    if has_lin
+        r1 = Float32(s_new / s_old)
+        for i in 1:n_old
+            a = cellmap(i, k_old, k_new)
+            θ_new[np_new + a] = θ_old[np_old + i] * r1
+        end
+    end
     return θ_new
 end
 
@@ -308,21 +405,27 @@ scaled_input(states::AbstractArray{Float32,3}, s::Real) =
     reshape(states, :, size(states, 3)) ./ Float32(s)
 
 # ------------------------------------------------------------
-# 評価: log ψ_J = xᵀ U x  (特徴行列なし)
+# 評価: log ψ_J = xᵀ U x (+ bᵀ x)  (特徴行列なし)
 # ------------------------------------------------------------
-function jastrow_logpsi(states::AbstractArray, U::AbstractMatrix, s::Real) 
+function jastrow_logpsi(states::AbstractArray, U::AbstractMatrix, s::Real,
+                        b::Union{Nothing, AbstractVector} = nothing)
     X = states ./ Float32(s)
-    vec(sum((U * X) .* X, dims = 1))
+    lp = vec(sum((U * X) .* X, dims = 1))
+    if b !== nothing
+        lp = lp .+ (transpose(X) * b)
+    end
+    return lp
 end
- 
+
 # ------------------------------------------------------------
-# SR 用: O_J [npair, nb]  (サンプルした配置についてのみ呼ぶ)
+# SR 用: O_J [npair (+ n), nb]  (サンプルした配置についてのみ呼ぶ)
 # ------------------------------------------------------------
-function jastrow_O(states::AbstractMatrix, ji::JastrowIndex, s::Real)
+function jastrow_O(states::AbstractMatrix, ji::JastrowIndex, s::Real; linear::Bool = false)
     X = states ./ Float32(s)
     n, nb = size(X)
     outer = reshape(X, n, 1, nb) .* reshape(X, 1, n, nb)       # outer[i,j,b] = x_i x_j
-    return reshape(outer, n * n, nb)[ji.lin, :]                # 上三角の行だけ
+    O_pair = reshape(outer, n * n, nb)[ji.lin, :]              # 上三角の行だけ
+    return linear ? vcat(O_pair, X) : O_pair
 end
 
 """
@@ -330,12 +433,13 @@ end
 """
 function eval_complex_network(model, inputs, nqs_params::NqsParametersWithJastrow, st)
     # 入力は [n_modes, 3, n_walkers] の形状を想定
-    outputs, _ = Lux.apply(model, log.(1 .+ inputs), nqs_params.nqs_params, st)
+    model_in = _uses_feature_layer(model) ? inputs : log.(1 .+ inputs)
+    outputs, _ = Lux.apply(model, model_in, nqs_params.nqs_params, st)
     log_psi_nqs = _complex_logsumexp(outputs)
 
-    # jastrow_logpsi 内で s = N/3 で1回だけ割る（jastrow_O と同じ s^{-2} スケーリング）
+    # jastrow_logpsi 内で s = N/3 で1回だけ割る（jastrow_O と同じスケーリング）
     X = reshape(inputs, :, size(inputs, 3))
-    log_psi_jastrow = jastrow_logpsi(X, nqs_params.U, nqs_params.N / 3)
+    log_psi_jastrow = jastrow_logpsi(X, nqs_params.U, nqs_params.N / 3, nqs_params.b)
 
     if nqs_params.marshall_sign
         # 反強磁性スピン1一重項の厳密基準符号 (-1)^{N_+}, N_+ = Σ_l n_{l, +1}

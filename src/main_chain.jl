@@ -105,6 +105,12 @@ function parse_commandline()
         "--use_norm"
             help = "resnet の RMSNorm 有効化 (true / false)"
             arg_type = String
+        "--feature_mode"
+            help = "入力特徴量モード (log: 3ch / phys: 8ch 物理特徴)"
+            arg_type = String
+        "--jastrow_linear"
+            help = "Jastrow への 1 体線形項 b^T x の追加 (true / false)"
+            arg_type = String
         "--e_clip_mad"
             help = "勾配用 E_loc の MAD クリッピング係数（0 以下で無効、例: 5.0）"
             arg_type = Float32
@@ -348,9 +354,23 @@ function main()
             error("--use_norm は true または false を指定してください（指定値: $(args["use_norm"])）")
         end
     end
+    if args["feature_mode"] !== nothing
+        model_config["feature_mode"] = lowercase(strip(args["feature_mode"]))
+    end
+    if args["jastrow_linear"] !== nothing
+        s_jl = lowercase(strip(args["jastrow_linear"]))
+        if s_jl in ("true", "1", "yes")
+            model_config["jastrow_linear"] = true
+        elseif s_jl in ("false", "0", "no")
+            model_config["jastrow_linear"] = false
+        else
+            error("--jastrow_linear は true または false を指定してください（指定値: $(args["jastrow_linear"])）")
+        end
+    end
     # --arch 未指定でも resnet 専用オプションが指定されていれば自動で resnet に切替
     if args["arch"] === nothing &&
-       (args["n_blocks"] !== nothing || args["activation"] !== nothing || args["use_norm"] !== nothing) &&
+       (args["n_blocks"] !== nothing || args["activation"] !== nothing || args["use_norm"] !== nothing ||
+        lowercase(strip(String(get(model_config, "feature_mode", "log")))) != "log") &&
        lowercase(strip(String(get(model_config, "arch", "legacy")))) == "legacy"
         model_config["arch"] = "resnet"
     end
@@ -360,6 +380,8 @@ function main()
     n_blocks = Int(get(model_config, "n_blocks", 1))
     activation = String(get(model_config, "activation", "tanh"))
     use_norm = Bool(get(model_config, "use_norm", false))
+    feature_mode = String(get(model_config, "feature_mode", "log"))
+    jastrow_linear = Bool(get(model_config, "jastrow_linear", false))
     marshall_sign = Bool(get(model_config, "marshall_sign", false))
 
     # IO設定の読み込み
@@ -397,9 +419,10 @@ function main()
     # B. 複素数出力NQSモデルの構築 (出力 2*n_heads ch)
     nqs_model = build_momentum_nqs(k_max;
         hidden_dim = hidden_dim, n_heads = n_heads,
-        arch = arch, n_blocks = n_blocks, activation = activation, use_norm = use_norm)
+        arch = arch, n_blocks = n_blocks, activation = activation, use_norm = use_norm,
+        feature_mode = feature_mode, n_scale = n_particles)
     ji = to_gpu(JastrowIndex(3 * (2 * k_max + 1)))
-    J = CUDA.zeros(Float32, npair(ji))
+    J = CUDA.zeros(Float32, jastrow_length(ji, jastrow_linear))
     initfilename = args["init"]
     if initfilename == "fresh" || isempty(initfilename)
         ps_cpu, st_cpu = initialize_model(nqs_model, rng)
@@ -428,17 +451,23 @@ function main()
     end
     e_start = 1
     nqs_length = Lux.parameterlength(ps_cpu)
-    println("モデル構成: arch=$(arch), hidden_dim=$(hidden_dim), n_blocks=$(n_blocks), act=$(activation), use_norm=$(use_norm), n_heads=$(n_heads), marshall=$(marshall_sign), params=$(nqs_length)")
-    U = build_U(J, ji)
-    
-    n_length = nqs_length + npair(ji)
+    # 読み込んだ Jastrow の長さに合わせて jastrow_linear を整合（旧 2 体のみのチェックポイント読み込みにも対応）
+    if length(J) == npair(ji) && jastrow_linear
+        J = vcat(J, CUDA.zeros(Float32, ji.n))
+    elseif length(J) == npair(ji) + ji.n && !jastrow_linear
+        jastrow_linear = true
+    end
+    println("モデル構成: arch=$(arch), hidden_dim=$(hidden_dim), n_blocks=$(n_blocks), act=$(activation), use_norm=$(use_norm), feat=$(feature_mode), jlin=$(jastrow_linear), n_heads=$(n_heads), marshall=$(marshall_sign), params=$(nqs_length)+$(length(J))")
+    U, b_j = build_U_and_b(J, ji)
+
+    n_length = nqs_length + length(J)
  
     # 重み(ps)と状態(st)をGPUへ転送
     nqs_params = ComponentArray(ps_cpu) |> cu
     st = st_cpu |> cu
 
     ## 結合パラメータ
-    ps = NqsParametersWithJastrow(nqs_params, U, n_particles, marshall_sign)
+    ps = NqsParametersWithJastrow(nqs_params, U, b_j, n_particles, marshall_sign)
 
     # C. サンプラーバッファの確保
     sampler = MCMCSampler(basis)
@@ -514,8 +543,9 @@ function main()
             ## report("Compute local Energy")
             ## O_c = compute_jacobian(nqs_model, inputs_c, ps, st)  # [n_params, length(c)]
             inputs_tmp = reshape(inputs_c, (2 * k_max + 1) * 3, :)
-            ON_c, _ = compute_O_bar(inputs_tmp, ps.nqs_params; activation = activation)
-            O_c = vcat(ON_c, ComplexF32.(jastrow_O(inputs_tmp, ji, n_particles / 3)))
+            ON_c, _ = compute_O_bar(inputs_tmp, ps.nqs_params;
+                activation = activation, feature_mode = feature_mode, n_scale = n_particles)
+            O_c = vcat(ON_c, ComplexF32.(jastrow_O(inputs_tmp, ji, n_particles / 3; linear = jastrow_linear)))
             ## report("Compute jacobian")
           
             w = w_lst[c]
@@ -598,8 +628,8 @@ function main()
         ## println("norm of delta_p_nqs = $(sqrt(sum(abs2, delta_p_nqs))), norm of delta_p_J = $(sqrt(sum(abs2, delta_p_J)))")
         nqs_params .= nqs_params .- lr_cur .* delta_p_nqs
         J .= J .- lr_cur .* delta_p_J
-        U = build_U(J, ji)
-        ps = NqsParametersWithJastrow(nqs_params, U, n_particles, marshall_sign)
+        U, b_j = build_U_and_b(J, ji)
+        ps = NqsParametersWithJastrow(nqs_params, U, b_j, n_particles, marshall_sign)
 
         ## report("End")
         ## end

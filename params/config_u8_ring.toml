@@ -47,6 +47,8 @@ n_heads = 8
 n_blocks = 1
 activation = "tanh"
 use_norm = false
+feature_mode = "log"
+jastrow_linear = false
 marshall_sign = true
 
 [io]

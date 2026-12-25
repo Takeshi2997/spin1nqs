@@ -81,6 +81,26 @@ Random.seed!(20261224)
         n_plus = vec(sum(x[:, 3, :]; dims = 1))
         @test isapprox(real.(lp_ms), real.(lp_full); atol = 1e-6)
         @test isapprox(imag.(lp_ms) .- imag.(lp_full), Float32(π) .* n_plus; rtol = 1e-5, atol = 1e-5)
+
+        # (d) 1体線形項つき Jastrow (jastrow_linear = true) の評価・ヤコビアン一致
+        J_lin = 0.1f0 .* randn(rng, Float32, jastrow_length(ji, true))
+        U_lin, b_lin = build_U_and_b(J_lin, ji)
+        ps_lin = NqsParametersWithJastrow(ps_nqs, U_lin, b_lin, N, false)
+        lp_lin = eval_complex_network(model, x, ps_lin, st)
+        lp_j_lin = jastrow_logpsi(x_flat, U_lin, N / 3, b_lin)
+        @test isapprox(lp_lin .- lp_base, ComplexF32.(lp_j_lin); rtol = 1e-5, atol = 1e-6)
+        O_J_lin = jastrow_O(x_flat, ji, N / 3; linear = true)
+        @test size(O_J_lin) == (length(J_lin), nb)
+        for idx in (1, npair(ji), npair(ji) + 1, length(J_lin))
+            Jp = copy(J_lin); Jp[idx] += eps
+            Jm = copy(J_lin); Jm[idx] -= eps
+            Up, bp = build_U_and_b(Jp, ji)
+            Um, bm = build_U_and_b(Jm, ji)
+            f_p = real.(eval_complex_network(model, x, NqsParametersWithJastrow(ps_nqs, Up, bp, N, false), st))
+            f_m = real.(eval_complex_network(model, x, NqsParametersWithJastrow(ps_nqs, Um, bm, N, false), st))
+            fd = (f_p .- f_m) ./ (2 * eps)
+            @test isapprox(O_J_lin[idx, :], fd; rtol = 1e-3, atol = 1e-4)
+        end
     end
 end
 
@@ -118,23 +138,28 @@ end
     x_flat = reshape(x, :, nb)
 
     configs = [
-        (n_blocks = 1, activation = "tanh", use_norm = false, n_heads = 1),
-        (n_blocks = 2, activation = "tanh", use_norm = true,  n_heads = 4),
-        (n_blocks = 2, activation = "silu", use_norm = false, n_heads = 4),
-        (n_blocks = 3, activation = "silu", use_norm = true,  n_heads = 1),
-        (n_blocks = 3, activation = "silu", use_norm = true,  n_heads = 8),
+        (n_blocks = 1, activation = "tanh", use_norm = false, n_heads = 1, feature_mode = "log"),
+        (n_blocks = 2, activation = "tanh", use_norm = true,  n_heads = 4, feature_mode = "log"),
+        (n_blocks = 2, activation = "silu", use_norm = false, n_heads = 4, feature_mode = "log"),
+        (n_blocks = 3, activation = "silu", use_norm = true,  n_heads = 1, feature_mode = "log"),
+        (n_blocks = 3, activation = "silu", use_norm = true,  n_heads = 8, feature_mode = "log"),
+        (n_blocks = 2, activation = "tanh", use_norm = true,  n_heads = 4, feature_mode = "phys"),
+        (n_blocks = 3, activation = "silu", use_norm = true,  n_heads = 8, feature_mode = "phys"),
     ]
 
     for cfg in configs
+        n_scale = 8.0f0
         model = build_momentum_nqs(k_max;
             hidden_dim = 16, n_heads = cfg.n_heads,
             arch = "resnet", n_blocks = cfg.n_blocks,
-            activation = cfg.activation, use_norm = cfg.use_norm)
+            activation = cfg.activation, use_norm = cfg.use_norm,
+            feature_mode = cfg.feature_mode, n_scale = n_scale)
         ps_raw, st = initialize_model(model, rng)
         ps = ComponentVector{Float32}(ps_raw)
         ps .+= 0.05f0 .* randn(rng, Float32, length(ps))
 
-        O_manual, logpsi_manual = compute_O_bar(x_flat, ps; activation = cfg.activation)
+        O_manual, logpsi_manual = compute_O_bar(x_flat, ps;
+            activation = cfg.activation, feature_mode = cfg.feature_mode, n_scale = n_scale)
         logpsi_lux = eval_complex_network(model, x, ps, st)
         @test isapprox(logpsi_manual, logpsi_lux; rtol = 1e-5, atol = 1e-5)
 
@@ -145,16 +170,20 @@ end
         @test isapprox(O_manual, O_zygote; rtol = 1e-4, atol = 1e-4)
     end
 
-    # expand_params の resnet 対応確認（k_max=2 -> 4 でゼロ埋め配置の波動関数が厳密一致）
-    m_old = build_momentum_nqs(2; hidden_dim = 16, n_heads = 4, arch = "resnet", n_blocks = 2, activation = "silu", use_norm = true)
-    m_new = build_momentum_nqs(4; hidden_dim = 16, n_heads = 4, arch = "resnet", n_blocks = 2, activation = "silu", use_norm = true)
-    ps_old_raw, st_old = initialize_model(m_old, rng)
-    ps_old = ComponentVector{Float32}(ps_old_raw)
-    ps_new, st_new = expand_params(ps_old, 2, 4, m_new, rng)
+    # expand_params の resnet 対応確認（log / phys 両方で k_max=2 -> 4 のゼロ埋め配置が厳密一致）
     x_pad = zeros(Float32, 9, 3, nb)
     x_pad[3:7, :, :] .= x
-    @test isapprox(eval_complex_network(m_old, x, ps_old, st_old),
-                   eval_complex_network(m_new, x_pad, ps_new, st_new); rtol = 1e-5, atol = 1e-5)
+    for fm in ("log", "phys")
+        m_old = build_momentum_nqs(2; hidden_dim = 16, n_heads = 4, arch = "resnet", n_blocks = 2,
+            activation = "silu", use_norm = true, feature_mode = fm, n_scale = 8.0f0)
+        m_new = build_momentum_nqs(4; hidden_dim = 16, n_heads = 4, arch = "resnet", n_blocks = 2,
+            activation = "silu", use_norm = true, feature_mode = fm, n_scale = 8.0f0)
+        ps_old_raw, st_old = initialize_model(m_old, rng)
+        ps_old = ComponentVector{Float32}(ps_old_raw)
+        ps_new, st_new = expand_params(ps_old, 2, 4, m_new, rng)
+        @test isapprox(eval_complex_network(m_old, x, ps_old, st_old),
+                       eval_complex_network(m_new, x_pad, ps_new, st_new); rtol = 1e-5, atol = 1e-5)
+    end
 end
 
 @testset "3. minSR_update の実数返却と Float64 精度 (CPU)" begin
@@ -294,22 +323,39 @@ if GPU_OK
         x_gpu = cu(x_cpu)
         x_flat_gpu = cu(x_flat_cpu)
 
-        model = build_momentum_nqs(k_max;
-            hidden_dim = 32, n_heads = 8,
-            arch = "resnet", n_blocks = 3, activation = "silu", use_norm = true)
-        ps_cpu_raw, st_cpu = initialize_model(model, rng)
-        ps_cpu = ComponentVector{Float32}(ps_cpu_raw)
-        ps_gpu = cu(ps_cpu)
-        st_gpu = st_cpu |> cu
+        for fm in ("log", "phys")
+            model = build_momentum_nqs(k_max;
+                hidden_dim = 32, n_heads = 8,
+                arch = "resnet", n_blocks = 3, activation = "silu", use_norm = true,
+                feature_mode = fm, n_scale = 8.0f0)
+            ps_cpu_raw, st_cpu = initialize_model(model, rng)
+            ps_cpu = ComponentVector{Float32}(ps_cpu_raw)
+            ps_gpu = cu(ps_cpu)
+            st_gpu = st_cpu |> cu
 
-        O_cpu, lp_cpu = compute_O_bar(x_flat_cpu, ps_cpu; activation = "silu")
-        O_gpu, lp_gpu = compute_O_bar(x_flat_gpu, ps_gpu; activation = "silu")
-        lp_lux_gpu = eval_complex_network(model, x_gpu, ps_gpu, st_gpu)
+            O_cpu, lp_cpu = compute_O_bar(x_flat_cpu, ps_cpu; activation = "silu", feature_mode = fm, n_scale = 8.0f0)
+            O_gpu, lp_gpu = compute_O_bar(x_flat_gpu, ps_gpu; activation = "silu", feature_mode = fm, n_scale = 8.0f0)
+            lp_lux_gpu = eval_complex_network(model, x_gpu, ps_gpu, st_gpu)
 
-        @test isapprox(Array(lp_gpu), lp_cpu; rtol = 1e-5, atol = 1e-5)
-        @test isapprox(Array(lp_lux_gpu), lp_cpu; rtol = 1e-5, atol = 1e-5)
-        @test isapprox(Array(O_gpu), O_cpu; rtol = 1e-4, atol = 1e-4)
-        @test all(isfinite, Array(O_gpu))
+            @test isapprox(Array(lp_gpu), lp_cpu; rtol = 1e-5, atol = 1e-5)
+            @test isapprox(Array(lp_lux_gpu), lp_cpu; rtol = 1e-5, atol = 1e-5)
+            @test isapprox(Array(O_gpu), O_cpu; rtol = 1e-4, atol = 1e-4)
+            @test all(isfinite, Array(O_gpu))
+
+            # 1体線形項つき Jastrow の GPU 一致検証
+            ji_cpu = JastrowIndex(3 * n_modes)
+            ji_gpu = to_gpu(ji_cpu)
+            J_cpu = 0.05f0 .* randn(rng, Float32, jastrow_length(ji_cpu, true))
+            J_gpu = cu(J_cpu)
+            U_cpu, b_cpu = build_U_and_b(J_cpu, ji_cpu)
+            U_gpu, b_gpu = build_U_and_b(J_gpu, ji_gpu)
+            lp_full_cpu = eval_complex_network(model, x_cpu, NqsParametersWithJastrow(ps_cpu, U_cpu, b_cpu, 8, true), st_cpu)
+            lp_full_gpu = eval_complex_network(model, x_gpu, NqsParametersWithJastrow(ps_gpu, U_gpu, b_gpu, 8, true), st_gpu)
+            @test isapprox(Array(lp_full_gpu), lp_full_cpu; rtol = 1e-5, atol = 1e-5)
+            OJ_cpu = jastrow_O(x_flat_cpu, ji_cpu, 8 / 3; linear = true)
+            OJ_gpu = jastrow_O(x_flat_gpu, ji_gpu, 8 / 3; linear = true)
+            @test isapprox(Array(OJ_gpu), OJ_cpu; rtol = 1e-5, atol = 1e-5)
+        end
     end
 else
     @testset "GPU テスト" begin
