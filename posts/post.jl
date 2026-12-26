@@ -49,11 +49,15 @@ function find_checkpoint(srcdir::AbstractString, prefix::AbstractString, epoch::
 end
 
 function main()
+    n_thermal_override = nothing
     if length(ARGS) >= 2
         srcdir = rstrip(ARGS[1], ['/', '\\'])
         epoch = parse(Int, ARGS[2])
         srcday = basename(srcdir)
-        dirname = length(ARGS) >= 3 ? ARGS[3] : "./data/" * srcday * "_estimated"
+        dirname = (length(ARGS) >= 3 && !isempty(ARGS[3])) ? ARGS[3] : "./data/" * srcday * "_estimated"
+        if length(ARGS) >= 4 && !isempty(ARGS[4])
+            n_thermal_override = parse(Int, ARGS[4])
+        end
     else
         srcday = "n_scan_20261028"
         srcdir = "./data/.old/" * srcday
@@ -89,12 +93,14 @@ function main()
 
     print_system_summary(stdout, sp)
 
-    # 推定設定の読み込み
+    # 推定設定の読み込み（大 N でも初期配置 (0,N,0) の残留を防ぐため最低 4096 ステップ＋事前一様拡散）
     estimate_config = config["estimate"]
     chunk = estimate_config["chunk"]
     n_walkers = estimate_config["n_walkers"]
     n_steps = estimate_config["n_steps"]
-    n_thermal = estimate_config["n_thermal"]
+    n_preheat = Int(get(estimate_config, "n_preheat", 500))
+    n_thermal_cfg = Int(estimate_config["n_thermal"])
+    n_thermal = n_thermal_override !== nothing ? n_thermal_override : max(n_thermal_cfg, 4096)
     n_interval = estimate_config["n_interval"]
     n_total = n_walkers * n_steps
 
@@ -174,12 +180,23 @@ function main()
     max_transitions = min(n_particles, 3 * (2 * k_max + 1))^2 * 3 * (4 * k_max + 1)
     buffer = PhysicsBuffer(k_max, max_transitions, chunk)
  
-    # === 3. マルコフ連鎖の熱平衡化（Thermalization） ===
-    println("マルコフ連鎖を熱平衡化中 ($(n_thermal) ステップ)...")
+    # === 3. マルコフ連鎖の熱平衡化（事前一様拡散 + Thermalization） ===
+    if n_preheat > 0
+        println("事前一様拡散を実施中 ($(n_preheat) ステップ)...")
+        for _ in 1:n_preheat
+            sample_step_uniform!(sampler, basis, nothing, k_max, n_particles, nothing, nothing, 0f0)
+        end
+    end
+    println("マルコフ連鎖を熱平衡化中 ($(n_thermal) ステップ, beta=$(beta))...")
     for step in 1:n_thermal
         sample_step!(sampler, basis, nqs_model, k_max, n_particles, ps, st, beta)
     end
-    println("熱平衡化が完了しました。")
+    n1_th = sum(@view(basis.states[:, 1, :])) / basis.n_walkers
+    n2_th = sum(@view(basis.states[:, 2, :])) / basis.n_walkers
+    n3_th = sum(@view(basis.states[:, 3, :])) / basis.n_walkers
+    noff_th = n_particles - sum(@view(basis.states[k_max + 1, :, :])) / basis.n_walkers
+    @printf("熱平衡化が完了しました。(post-thermal raw: <n1>=%.2f, <n2>=%.2f, <n3>=%.2f, n_off=%.2f)\n",
+            n1_th, n2_th, n3_th, noff_th)
 
     # === 4. 推定 ===
     # サンプリングとデータ収集

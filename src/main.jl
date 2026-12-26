@@ -203,13 +203,22 @@ function main()
     E_lst = CUDA.zeros(ComplexF32, n_total)
     O_lst = CUDA.zeros(ComplexF32, n_total, n_length)
  
-    # === 3. マルコフ連鎖の熱平衡化（Thermalization） ===
+    # === 3. マルコフ連鎖の熱平衡化（事前一様拡散 + Thermalization） ===
+    n_preheat = 500
+    for _ in 1:n_preheat
+        sample_step_uniform!(sampler, basis, nothing, k_max, n_particles, nothing, nothing, 0f0)
+    end
     beta_init = scheduled_beta(e_start, n_epochs, beta, beta_end)
-    println("マルコフ連鎖を熱平衡化中 ($(n_thermal) ステップ, beta=$(beta_init))...")
+    println("マルコフ連鎖を熱平衡化中 (preheat=$(n_preheat) + $(n_thermal) ステップ, beta=$(beta_init))...")
     for step in 1:n_thermal
         sample_step!(sampler, basis, nqs_model, k_max, n_particles, ps, st, beta_init)
     end
-    println("熱平衡化が完了しました。")
+    n1_th = sum(@view(basis.states[:, 1, :])) / basis.n_walkers
+    n2_th = sum(@view(basis.states[:, 2, :])) / basis.n_walkers
+    n3_th = sum(@view(basis.states[:, 3, :])) / basis.n_walkers
+    noff_th = n_particles - sum(@view(basis.states[k_max + 1, :, :])) / basis.n_walkers
+    @printf("熱平衡化が完了しました。(post-thermal raw: <n1>=%.2f, <n2>=%.2f, <n3>=%.2f, n_off=%.2f)\n",
+            n1_th, n2_th, n3_th, noff_th)
 
     ## report("Initialize")
     # === 4. メイン学習ループ ===
